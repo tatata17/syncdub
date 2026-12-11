@@ -797,7 +797,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 57       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 58       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -5395,6 +5395,62 @@ def compare_fail_record(rec, progress=lambda f, m: None):
     return v, lines
 
 
+def jp_near(rows, t):
+    """jp_at と同じ。ただし、どの区間にも入らない所では、いちばん近い区間のずれをそのまま当てはめた目安を返す(区間が1つもなければ None)。"""
+    v = jp_at(rows, t)
+    if v is not None or not rows:
+        return v
+    a, b, js, _je = min(rows, key=lambda r: min(abs(t - r[0]), abs(t - r[1])))
+    return js + (t - a)
+
+
+def export_clip(src, start, dur, dst, astream=None, height=360):
+    """報告用の切り抜きを作る(小さく作り直す。映像は高さ360・音声はAAC)。astream: 使う音声の番号(None なら全部)。
+    start は、ファイルの頭からの秒。映像がないファイルは、音声だけになる。"""
+    cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{max(start, 0.0):.3f}", "-t", f"{dur:.3f}", "-i", str(src),
+           "-map", "0:v:0?", "-map", "0:a" if astream is None else f"0:a:{astream}",
+           "-vf", f"scale=-2:{height}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "128k", "-sn", "-dn", "-avoid_negative_ts", "make_zero", str(dst)]
+    r = subprocess.run(cmd, capture_output=True, **NOWIN)
+    if r.returncode != 0 or not Path(dst).exists() or Path(dst).stat().st_size < 1000:
+        raise RuntimeError(r.stderr.decode(errors="ignore")[-400:] or "切り抜きを作れませんでした")
+
+
+def export_report_pack(folder, t_en, pad, en, jp, rows, out_path=None, text="", say=lambda m: None):
+    """報告用のファイルを、1つのフォルダにまとめて出す。戻り値: [できたファイルの名前], [作れなかったものの説明]。
+    en / jp: Media。rows: 合成に使う区間(segs_to_rows の形)。t_en: おかしい所(英語版の時刻 = 出来上がりの時刻)。
+    出すもの: 英語版・日本語の録画・(あれば)出来上がり の切り抜き(前後 pad 秒)と、説明のテキスト。元のファイルは変えない。"""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    made, failed = [], []
+    a = max(t_en - pad, 0.0)
+    d = (t_en + pad) - a
+    t_jp = jp_near(rows, t_en)
+    plan = [("英語版.mp4", en.path, a + en.voff, d, 0, f"英語版の {a:.2f}秒〜{a + d:.2f}秒")]
+    if t_jp is not None:
+        ja = max(t_jp - pad, 0.0)
+        plan.append(("日本語の録画.mp4", jp.path, ja + jp.voff, (t_jp + pad) - ja, jp.astream,
+                     f"日本語の録画の {ja:.2f}秒〜{t_jp + pad:.2f}秒 (おかしい所に当たる位置は {t_jp:.2f}秒"
+                     + ("" if jp_at(rows, t_en) is not None else "。区間の外なので、近い区間からの目安") + ")"))
+    else:
+        failed.append("日本語の録画の切り抜き: 区間が1つもないので、位置を決められませんでした")
+    if out_path and os.path.exists(out_path):
+        plan.append(("出来上がり.mp4", out_path, a, d, None, f"出来上がりの {a:.2f}秒〜{a + d:.2f}秒 (音声は全部)"))
+    L = [text.rstrip(), "", "■ 切り抜き (どれも小さく作り直したものです。時刻は、元のファイルの映像の頭から)"]
+    for name, src, st, du, ast, desc in plan:
+        say(f"{name} を作っています…")
+        try:
+            export_clip(src, st, du, folder / name, ast)
+            made.append(name)
+            L.append(f"  {name}: {desc}")
+        except Exception as ex:  # noqa: BLE001
+            failed.append(f"{name}: {str(ex).strip()[-200:]}")
+            L.append(f"  {name}: 作れませんでした")
+    (folder / "報告.txt").write_text("\n".join(L) + "\n", encoding="utf-8")
+    made.append("報告.txt")
+    return made, failed
+
+
 def run_regress(base, say=print, progress=lambda f, m: None):
     """記録を全部やり直して比べ、報告文を返す。成功の記録のあとに、合わなかった所の記録も確かめる。"""
     recs = load_records(base)
@@ -6066,7 +6122,7 @@ class App(_TkBase):
         b_.pack(pady=2)
         Tooltip(b_, "合っていない所を、時刻つきで記録します(このパソコンの中だけ)。\n"
                     "新しい版に更新したあと、「更新・設定」→「記録と比べる」で、直ったかどうかを確かめられます。")
-        tk.Label(c3, anchor="w", fg="#667", text="行を選ぶと、その区間の先頭を聞き比べられます。「要確認」の行は特に聞いて確かめてください。\n"
+        tk.Label(c3, anchor="w", justify="left", fg="#667", text="行を選ぶと、その区間の先頭を聞き比べられます。「要確認」の行は特に聞いて確かめてください。\n"
                  "「合い具合」は、自動合わせの手ごたえです(高い / 不確か / 低い。かっこの数字は音の一致度で、10以上が目安)。「高い」でも、似た場面に合っていることはあります。"
                  ).pack(fill="x", padx=12, pady=(0, 6))
 
@@ -7703,6 +7759,16 @@ class App(_TkBase):
         tk.Label(fr, fg="#667", justify="left", anchor="w", wraplength=520, text=(
             "「正しい位置が分かる」にチェックを入れると、新しい版でその位置に合うようになったかを確かめられます。"
             "分からないときは外したままで構いません(結果が変わったかどうかだけを見ます)。")).grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 8))
+        v_pack = tk.BooleanVar(value=True)
+        v_pad = tk.StringVar(value="15")
+        pf = ttk.Frame(fr)
+        pf.grid(row=6, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(pf, text="報告用のファイルも出す (前後", variable=v_pack).pack(side="left")
+        ttk.Entry(pf, textvariable=v_pad, width=4).pack(side="left")
+        ttk.Label(pf, text="秒の切り抜き動画と、説明のテキスト)").pack(side="left")
+        tk.Label(fr, fg="#667", justify="left", anchor="w", wraplength=520, text=(
+            "保存先と同じ場所に「syncdub_報告_…」のフォルダを作り、英語版・日本語の録画・出来上がり(あれば)の、その所だけの小さい動画を入れます。"
+            "元のファイルは変えません。どこにも送りません(送るかどうかは、自分で決められます)。")).grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 8))
 
         def save():
             try:
@@ -7711,6 +7777,13 @@ class App(_TkBase):
             except (ValueError, TypeError):
                 messagebox.showwarning("合わない所を記録", "時刻は 00:01:23.456 の形で入れてください。", parent=w)
                 return
+            pad = 0.0
+            if v_pack.get():
+                try:
+                    pad = min(max(float(v_pad.get()), 3.0), 120.0)
+                except ValueError:
+                    messagebox.showwarning("合わない所を記録", "前後の秒数は、数字で入れてください(3〜120)。", parent=w)
+                    return
             try:
                 f, n = self._save_failure(t_en, t_jp, v_kind.get(), v_memo.get().strip())
             except OSError as ex:
@@ -7718,13 +7791,76 @@ class App(_TkBase):
                 return
             w.destroy()
             self.say(f"合わない所を記録しました ({f.name}、この素材で {n} か所目)")
+            if pad:
+                self._export_pack(t_en, t_jp, v_kind.get(), v_memo.get().strip(), pad)
+                return
             messagebox.showinfo("記録しました", f"{f.name} に記録しました(この素材で {n} か所目)。\n\n"
                                 "新しい版に更新したあと、「更新・設定」→「記録と比べる」で、直ったかどうかを確かめられます。")
         bf = ttk.Frame(fr)
-        bf.grid(row=6, column=0, columnspan=3, sticky="e")
+        bf.grid(row=8, column=0, columnspan=3, sticky="e")
         ttk.Button(bf, text="記録する", command=save).pack(side="left", padx=4)
         ttk.Button(bf, text="やめる", command=w.destroy).pack(side="left")
-        self._fail_dialog = (w, v_en, v_jp, v_know, v_kind, v_memo, save)       # 動作確認用
+        self._fail_dialog = (w, v_en, v_jp, v_know, v_kind, v_memo, save, v_pack, v_pad)       # 動作確認用
+
+    def _export_pack(self, t_en, t_jp, kind, memo, pad):
+        """報告用のファイル(その所だけの切り抜き動画と、説明のテキスト)を、保存先と同じ場所のフォルダに出す。"""
+        en, jp = self.media["en"], self.media["jp"]
+        rows = segs_to_rows(self.segs)
+        out = self.out_path.get().strip()
+        base = Path(out).resolve().parent if out and Path(out).resolve().parent.is_dir() else Path(en.path).resolve().parent
+        name = re.sub(r'[\\/:*?"<>|]', "_", Path(jp.path).stem)[:60]
+        folder = base / f"syncdub_報告_{name}_{int(t_en // 60):02d}m{int(t_en % 60):02d}s_{datetime.now():%m%d_%H%M%S}"
+        show = lambda v: "なし(無音)" if v is None else f"{v:.2f}秒"  # noqa: E731
+        last = getattr(self, "_beta_last", None) or {}
+        flag, lv, conf = self._seg_level({"en_start": t_en, "en_end": t_en + 0.01}) if self.auto_flags is not None else ("", None, None)
+        T = [f"syncdub 合わない所の報告  {ver_label()}  {datetime.now():%Y-%m-%d %H:%M}", report_env(), "",
+             f"■ おかしい所: 英語版の {tc(t_en)} ({t_en:.2f}秒)  [{kind}]",
+             f"  そこに出ている日本語の録画の時刻: {show(jp_at(rows, t_en))}",
+             f"  正しい位置(日本語の録画の時刻): {'分からない' if t_jp is None else f'{tc(t_jp)} ({t_jp:.2f}秒)'}",
+             "  合い具合: " + ("(手で直したあと)" if lv is None else LEVEL_NAME[lv] + (f" ({conf:.0f})" if conf is not None else "") + (f" / {flag}" if flag else "")),
+             f"  メモ: {memo or '(なし)'}", "",
+             f"英語版: {Path(en.path).name} / 長さ {_mmss(en.end)} / {en.fps:.3f}fps",
+             f"日本語: {Path(jp.path).name} / 長さ {_mmss(jp.end)} / {jp.fps:.3f}fps / 使った音声 {jp.astream}番",
+             f"合わせ方: {getattr(self, '_align_mode', '?')}" + (" (自動合わせのあと、手で直しています)" if self.auto_flags is None and self.items else "")]
+        if getattr(jp, "lr_note", ""):
+            T.append("※ 日本語の録画は、左右で音が大きく違います(二か国語音声かもしれません)")
+        T += ["", "■ 自動合わせの結果 (英語版 → 日本語の録画 / 状態)"]
+        for x in getattr(self, "_align_segs", []) or []:
+            je = x["jp_end"] if x.get("jp_end") is not None else x["jp_start"] + (x["en_end"] - x["en_start"])
+            T.append(f"  {x['en_start']:.2f}〜{x['en_end']:.2f} → {x['jp_start']:.2f}〜{je:.2f}" + (" 伸縮" if x.get("jp_end") is not None else "")
+                     + (f" / 一致度 {x['conf']:.0f}" if x.get("note") == "自動" and x.get("conf") else "") + (f" / {x['flag']}" if x.get("flag") else ""))
+        if getattr(self, "_align_unused", None):
+            T.append("  使わなかった日本語: " + ", ".join(f"{a:.1f}〜{b:.1f}" for a, b in self._align_unused))
+        T += ["", "■ 合成に使う区間 (英語版 → 日本語の録画)"]
+        T += [f"  {a:.2f}〜{b:.2f} → {js:.2f}" + (f"〜{je:.2f}" if je is not None else "") for a, b, js, je in rows]
+        T += ["", "■ 指定の一覧", "  " + json.dumps(self.items, ensure_ascii=False)]
+        if self.warns:
+            T += ["", "■ 警告"] + ["  " + str(x) for x in self.warns]
+        if last:
+            T += ["", f"■ 直近の自動チェック ({Path(str(last.get('out', ''))).name})"] + ["  " + str(x) for x in list(last.get("issues") or []) + list(last.get("notes") or [])]
+        text = "\n".join(T)
+        self._busy(True)
+        self.say("報告用のファイルを作っています…")
+
+        def work():
+            try:
+                made, failed = export_report_pack(folder, t_en, pad, en, jp, rows, out, text, say=lambda m_: self.q.put(lambda: self.say(m_)))
+            except Exception as ex:  # noqa: BLE001
+                log_exception("報告用のファイル", type(ex), ex, ex.__traceback__)
+                self.q.put(lambda ex=ex: (self._busy(False), self.say("報告用のファイルを作れませんでした"),
+                                          messagebox.showerror("報告用のファイル", f"作れませんでした。\n{ex}")))
+                return
+            self.q.put(lambda: done(made, failed))
+
+        def done(made, failed):
+            self._busy(False)
+            self.say(f"報告用のファイルを出しました ({folder.name})")
+            self._pack_last = (folder, made, failed)
+            messagebox.showinfo("報告用のファイル", "合わない所を記録して、報告用のファイルを出しました。\n\n" + str(folder) + "\n\n"
+                                "・" + "\n・".join(made) + ("\n\n作れなかったもの:\n・" + "\n・".join(failed) if failed else "") + "\n\n"
+                                "ファイルの名前(番組名が入ることがあります)が「報告.txt」に書かれます。人に送る前に、中身を確かめてください。")
+            self._open_dir(str(folder))
+        threading.Thread(target=work, daemon=True).start()
 
     def _save_failure(self, t_en, t_jp, kind, memo):
         """合わなかった所を1つ、記録のファイルに足す。戻り値: (ファイル, その素材で何か所目か)"""
