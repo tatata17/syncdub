@@ -797,7 +797,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 55       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 57       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -1062,6 +1062,58 @@ def parse_tc(text, fps):
 
 
 # ------------------------------------------------------------------ メディア
+LR_DIFF_CORR = 0.2    # 0.5秒ごとに左右の波形を比べて、似かた(相関)がこれ未満なら「左右で別の音」と数える
+LR_DIFF_FRAC = 0.35   # 「左右で別の音」が、音のある時間のこの割合以上なら、二か国語音声かもしれないと知らせる
+#   目安: 左右に別々の声を入れた音(合成して作った二か国語)は 0.9 前後、左右に広がった音楽つきのステレオでも 0.15 ほど
+
+
+def lr_difference(path, astream, dur, n=6, win=20.0, sr=8000):
+    """左右の音が、どのくらい別物か。戻り値: 「左右で別の音」だった時間の割合(0〜1)。2チャンネルでない・音が少ないときは None。
+    二か国語音声(左=日本語・右=英語)に気づくためのもの。知らせるだけで、合わせ方や出力は変えない。
+    全体から n か所を win 秒ずつ読む(全部は読まない。長い録画でも数秒で済む)。"""
+    vals = []
+    for k in range(n):
+        t = max(0.0, dur * (k + 0.5) / n - win / 2)
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-t", f"{win}", "-i", path, "-map", f"0:a:{astream}", "-vn",
+                              "-ac", "2", "-ar", str(sr), "-f", "s16le", "-"], capture_output=True, **NOWIN).stdout
+        x = np.frombuffer(raw[: len(raw) // 4 * 4], dtype=np.int16).astype(np.float32).reshape(-1, 2)
+        m = sr // 2
+        for i in range(0, len(x) - m, m):
+            a, b = x[i:i + m, 0], x[i:i + m, 1]
+            a, b = a - a.mean(), b - b.mean()
+            ea, eb = float((a * a).mean()), float((b * b).mean())
+            if max(ea, eb) < 200.0 ** 2:        # ほぼ無音の所は数えない
+                continue
+            vals.append(abs(float((a * b).mean())) / (float(np.sqrt(ea * eb)) + 1e-9))
+    if len(vals) < 20:
+        return None
+    return float(np.mean(np.array(vals) < LR_DIFF_CORR))
+
+
+def lr_note(media):
+    """日本語の録画が二か国語音声かもしれないときの、知らせる文。そうでなければ ""。調べられないときも ""(知らせない)。"""
+    try:
+        st = audio_streams(media.info)[media.astream]
+        if int(st.get("channels") or 0) != 2:
+            return ""
+        d = lr_difference(media.path, media.astream, max(float(media.end), 1.0))
+    except Exception:  # noqa: BLE001
+        return ""
+    if d is None or d < LR_DIFF_FRAC:
+        return ""
+    return ("⚠ 日本語の録画は、左右で音が大きく違います。二か国語音声(左=日本語・右=英語 など)かもしれません。"
+            "そのまま合成すると、出来上がりに両方の声が入ります(自動では直しません。左右を聞いて確かめてください)。")
+
+
+def flag_level(flag):
+    """「要確認」の理由から、合い具合の段階を決める。0=高い(理由なし) / 1=位置などが不確か / 2=一致度が低い・映像と合わない。"""
+    if not flag:
+        return 0
+    return 2 if any(w in flag for w in ("一致度が低め", "映像が合いません", "おおまかに合わせただけ", "違う結果")) else 1
+
+
+LEVEL_NAME = ("高い", "不確か", "低い")
+LEVEL_COLOR = ("#2e9e57", "#e3a400", "#d8434a")
 
 
 class Media:
@@ -4347,6 +4399,7 @@ class Track(tk.Canvas):
         self.vs, self.vspan = 0.0, 60.0
         self.cursor = 0.0
         self.bands = []    # [(開始, 終了, 区間番号)]  色つきの帯
+        self.levels = []   # [(開始, 終了, 段階 0〜2)]  自動合わせの合い具合(帯の下の細い色。手で直すと消える)
         self.marks = []    # [(開始, 終了, 種類)]      CM / カット / 暗転
         self.pts = []      # [(時刻, ラベル)]          「同じ場面」の点
         self.sel = None    # 強調する区間番号
@@ -4576,6 +4629,12 @@ class Track(tk.Canvas):
             if xb < 0 or xa > W:
                 continue
             self.create_rectangle(max(xa, 0), 0, min(xb, W), body, fill=PASTEL[i % len(PASTEL)], outline="")
+        # --- 自動合わせの合い具合 (帯のいちばん下の細い色: 緑=高い / 黄=不確か / 赤=低い)
+        for a, b, lv in self.levels:
+            xa, xb = self.x_of(a), self.x_of(b)
+            if xb < 0 or xa > W:
+                continue
+            self.create_rectangle(max(xa, 0) + 1, body - (5 if lv == 0 else 8), min(xb, W) - 1, body, fill=LEVEL_COLOR[lv], outline="")
         # --- どの区間にも入らない部分 (灰色の斜線)
         if self.bands:
             cur, gaps = self.vs, []
@@ -5278,15 +5337,86 @@ def load_records(base):
     return recs
 
 
+FAIL_DIR = "合わなかった所"      # RECORD_DIR の中。成功の記録とは別のフォルダ(1素材・1つの合わせ方につき1ファイルで、合わなかった所を足していく)
+FAIL_KINDS = ("音がずれている", "別の場面の音が入っている", "音が出ない(無音になっている)", "余計な音が入っている(CMなど)", "その他")
+FAIL_TOL = 0.10                  # 正しい位置との差がこれ以内なら「直った」
+
+
+def jp_at(rows, t):
+    """区間リスト(segs_to_rows の形)で、英語版の t 秒目に出る日本語の録画の時刻。どの区間にも入らなければ None(無音)。"""
+    for a, b, js, je in rows:
+        if a - 1e-6 <= t < b:
+            return js + (t - a) * ((je - js) / (b - a) if je is not None and b > a else 1.0)
+    return None
+
+
+def load_fail_records(base):
+    recs = []
+    d = Path(base) / RECORD_DIR / FAIL_DIR
+    for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+        try:
+            r = json.loads(f.read_text(encoding="utf-8"))
+            if r.get("points"):
+                r["_file"] = str(f)
+                recs.append(r)
+        except Exception:  # noqa: BLE001
+            pass
+    return recs
+
+
+def compare_fail_record(rec, progress=lambda f, m: None):
+    """合わなかった所の記録1件を、今の版の自動合わせでやり直して確かめる。戻り値: (判定, [詳細の行])"""
+    if not (os.path.exists(rec["en"]) and os.path.exists(rec["jp"])):
+        return "素材が見つからない", [f"  英語版: {rec['en']}", f"  日本語: {rec['jp']}"]
+    en = Media(rec["en"])
+    jp = Media(rec["jp"], int(rec.get("jp_ast", 0)))
+    rows = segs_to_rows(align_for_record(en, jp, rec.get("mode", "音"), progress))
+    lines, fixed, still, unk = [], 0, 0, 0
+    show = lambda v: "無音" if v is None else f"{v:.2f}"  # noqa: E731
+    for p in rec["points"]:
+        now = jp_at(rows, p["en"])
+        head = f"  英語版 {_mmss(p['en'])} ({p['en']:.2f}秒) [{p.get('kind', '')}]"
+        if p.get("jp_ok") is not None:
+            if now is not None and abs(now - p["jp_ok"]) <= FAIL_TOL:
+                fixed += 1
+                lines.append(f"{head}: 直った (日本語 {show(now)} / 正しい位置 {p['jp_ok']:.2f})")
+            else:
+                still += 1
+                d = "" if now is None else f"、差 {now - p['jp_ok']:+.2f}秒"
+                lines.append(f"{head}: まだ合わない (日本語 {show(now)} / 正しい位置 {p['jp_ok']:.2f}{d})")
+        else:       # 正しい位置が分からない記録: 記録したときと結果が変わったかだけを見る
+            unk += 1
+            was = p.get("jp_got")
+            same = (was is None and now is None) or (was is not None and now is not None and abs(was - now) <= FAIL_TOL)
+            lines.append(f"{head}: {'記録のときと同じ結果' if same else '結果が変わった(聞いて確かめてください)'} (日本語 {show(was)} → {show(now)})")
+        if p.get("memo"):
+            lines.append(f"    メモ: {p['memo']}")
+    v = "まだ合わない所がある" if still else ("全部直った" if fixed and not unk else ("直った所あり・残りは聞いて確認" if fixed else "聞いて確認"))
+    return v, lines
+
+
 def run_regress(base, say=print, progress=lambda f, m: None):
-    """記録を全部やり直して比べ、報告文を返す。"""
+    """記録を全部やり直して比べ、報告文を返す。成功の記録のあとに、合わなかった所の記録も確かめる。"""
     recs = load_records(base)
-    L = [f"syncdub 回帰チェック  {ver_label()}  {datetime.now():%Y-%m-%d %H:%M}  記録 {len(recs)} 件", ""]
+    fails = load_fail_records(base)
+    total = max(len(recs) + len(fails), 1)
+    L = [f"syncdub 回帰チェック  {ver_label()}  {datetime.now():%Y-%m-%d %H:%M}  記録 {len(recs)} 件 / 合わなかった所の記録 {len(fails)} 件", ""]
     tally = {}
+    ftally = {}
+    FL = []
+    for k, r in enumerate(fails):
+        say(f"(合わなかった所 {k + 1}/{len(fails)}) {r.get('name', '?')} …")
+        try:
+            v, lines = compare_fail_record(r, lambda f, m, k=k: progress((len(recs) + k + f) / total, m))
+        except Exception as ex:  # noqa: BLE001
+            v, lines = "エラー", [f"  {ex}"]
+        ftally[v] = ftally.get(v, 0) + 1
+        FL.append(f"■ [合わなかった所] {r.get('name', '?')} [{r.get('mode', '音')}] → {v}")
+        FL += lines + [""]
     for k, r in enumerate(recs):
         say(f"({k + 1}/{len(recs)}) {r.get('name', '?')} …")
         try:
-            v, lines = compare_record(r, lambda f, m, k=k: progress((k + f) / max(len(recs), 1), m))
+            v, lines = compare_record(r, lambda f, m, k=k: progress((k + f) / total, m))
         except Exception as ex:  # noqa: BLE001
             v, lines = "エラー", [f"  {ex}"]
         tally[v] = tally.get(v, 0) + 1
@@ -5295,7 +5425,9 @@ def run_regress(base, say=print, progress=lambda f, m: None):
         if r.get("memo"):
             L.append(f"  記録のメモ: {r['memo']}")
         L.append("")
-    L.insert(1, "まとめ: " + (" / ".join(f"{k} {v}件" for k, v in tally.items()) if tally else "記録がありません"))
+    L += FL
+    L.insert(1, "まとめ: " + (" / ".join(f"{k} {v}件" for k, v in tally.items()) if tally else "成功の記録はありません")
+             + (" || 合わなかった所: " + " / ".join(f"{k} {v}件" for k, v in ftally.items()) if ftally else ""))
     return "\n".join(L)
 
 
@@ -5652,7 +5784,8 @@ class App(_TkBase):
 
         tk.Label(self.manual, justify="left", anchor="w", bg="#fff8e1", fg="#444", font=("", 9), wraplength=1220,
                  text="① 上(英語)と下(日本語)で『同じ場面』を探して登録 → ② CM・暗転・カットがあれば、波形をドラッグして範囲を選び、"
-                      "ボタンで指定。色つきの帯(A・B・C…)が自動でできます(同じ色=対応する区間 / 灰色の斜線=使わない部分)。"
+                      "ボタンで指定。色つきの帯(A・B・C…)が自動でできます(同じ色=対応する区間 / 灰色の斜線=使わない部分 / "
+                      "帯の下の細い色=自動合わせの合い具合で、緑=高い・黄=不確か・赤=低い)。"
                  ).pack(fill="x", padx=6, pady=(2, 0))
         hr = ttk.Frame(self.manual)
         hr.pack(fill="x", padx=6, pady=(2, 0))
@@ -5812,6 +5945,7 @@ class App(_TkBase):
         m.add_checkbutton(label="起動時に更新を確認", variable=self.auto_upd, command=self._save_auto)
         m.add_separator()
         m.add_command(label="記録と比べる (回帰チェック)", command=self._regress_window)
+        m.add_command(label="合わない所を記録…", command=self._record_failure)
         m.add_command(label="記録のフォルダを開く", command=self._open_records)
         m.add_separator()
         m.add_command(label="診断情報を保存… (不具合の報告用)", command=self._save_diagnostic)
@@ -5914,9 +6048,9 @@ class App(_TkBase):
         c3.pack(fill="both", expand=True, **pad)
         r3 = ttk.Frame(c3)
         r3.pack(fill="both", expand=True, padx=8, pady=6)
-        cols = ("n", "en", "jp", "st")
+        cols = ("n", "en", "jp", "cf", "st")
         self.etree = ttk.Treeview(r3, columns=cols, show="headings", height=5, selectmode="browse")
-        for c, h, w in zip(cols, ("区間", "英語版の時間", "日本語録画の時間", "状態"), (50, 220, 220, 330)):
+        for c, h, w in zip(cols, ("区間", "英語版の時間", "日本語録画の時間", "合い具合", "状態"), (50, 200, 200, 90, 300)):
             self.etree.heading(c, text=h)
             self.etree.column(c, width=w, anchor="w")
         self.etree.tag_configure("warn", background="#ffe9c7")
@@ -5928,7 +6062,12 @@ class App(_TkBase):
         ttk.Button(bt, text="▶ 英語版を聞く", width=16, command=lambda: self._listen("en")).pack(pady=2)
         ttk.Button(bt, text="▶ 日本語を聞く", width=16, command=lambda: self._listen("jp")).pack(pady=2)
         ttk.Button(bt, text="手動で直す →", width=16, command=lambda: self.nb.select(self.manual)).pack(pady=(10, 2))
-        tk.Label(c3, anchor="w", fg="#667", text="行を選ぶと、その区間の先頭を聞き比べられます。「要確認」の行は特に聞いて確かめてください。"
+        b_ = ttk.Button(bt, text="合わない所を記録…", width=16, command=self._record_failure)
+        b_.pack(pady=2)
+        Tooltip(b_, "合っていない所を、時刻つきで記録します(このパソコンの中だけ)。\n"
+                    "新しい版に更新したあと、「更新・設定」→「記録と比べる」で、直ったかどうかを確かめられます。")
+        tk.Label(c3, anchor="w", fg="#667", text="行を選ぶと、その区間の先頭を聞き比べられます。「要確認」の行は特に聞いて確かめてください。\n"
+                 "「合い具合」は、自動合わせの手ごたえです(高い / 不確か / 低い。かっこの数字は音の一致度で、10以上が目安)。「高い」でも、似た場面に合っていることはあります。"
                  ).pack(fill="x", padx=12, pady=(0, 6))
 
         # ④ 合成
@@ -7280,13 +7419,17 @@ class App(_TkBase):
         self.items = items_from_segs(segs, en_len)
         self._align_unused = list(info.get("unused_jp") or [])
         self._align_segs = [dict(x) for x in segs]
-        self.auto_flags = [(s["en_start"], s["en_end"], s["flag"]) for s in segs if s.get("flag")]
+        # 全部の区間ぶん持つ(理由が空 = 高い一致度)。一致度の数字は、音で合わせた区間だけ(映像で合わせた区間は、数字の意味が違うので出さない)
+        self.auto_flags = [(s["en_start"], s["en_end"], s.get("flag") or "",
+                            float(s["conf"]) if s.get("note") == "自動" and s.get("conf") else None) for s in segs]
         self.rebuild(track=had)
         if not had:
             self.reset_history()    # 何もない所からの自動合わせ: この結果が出発点(Ctrl+Z で空に戻らない)
         self.pbar.config(value=100)
-        warn = len(self.auto_flags)
+        warn = sum(1 for x in self.auto_flags if x[2])
         lines = [f"✔ 自動で合わせました (区間 {len(segs)} 個)。"]
+        if getattr(self.media["jp"], "lr_note", ""):
+            lines.append("・" + self.media["jp"].lr_note)
         if self.speed_key():
             lines.append(f"・{SPEED_MODES[self.speed_key()][0]} として合わせました"
                          + (f"({getattr(self, '_speed_by', '音')}から自動で判定。違っていたら、「詳細設定」で選び直してください)"
@@ -7307,14 +7450,23 @@ class App(_TkBase):
             ed = s["en_end"] - s["en_start"]
             je = s["jp_end"] if s["jp_end"] is not None else s["jp_start"] + ed
             if self.auto_flags is None:
-                flag, st = "", "手動で設定"
+                flag, st, cf = "", "手動で設定", "—"
             else:
-                flag = "・".join(f for a, b, f in self.auto_flags if a < s["en_end"] - 1e-6 and b > s["en_start"] + 1e-6)
+                flag, lv, conf = self._seg_level(s)
                 st = "要確認: " + flag if flag else "OK"
+                cf = LEVEL_NAME[lv] + (f" ({conf:.0f})" if conf is not None else "")
             self.etree.insert("", "end", iid=str(i), tags=("warn",) if flag else (), values=(
                 seg_letter(i), f"{self.short(s['en_start'])} 〜 {self.short(s['en_end'])}",
-                f"{self.short(s['jp_start'])} 〜 {self.short(je)}", st))
+                f"{self.short(s['jp_start'])} 〜 {self.short(je)}", cf, st))
         self.easy_render.state(["disabled"] if (not self.segs) else ["!disabled"])
+
+    def _seg_level(self, s):
+        """いまの区間 s に重なる、自動合わせの結果をまとめる。戻り値: (理由, 段階 0〜2, 一致度の数字 or None)。
+        重なる区間が複数あるときは、悪いほう(段階は大きいほう、数字は小さいほう)。"""
+        hit = [x for x in (self.auto_flags or []) if x[0] < s["en_end"] - 1e-6 and x[1] > s["en_start"] + 1e-6]
+        flag = "・".join(dict.fromkeys(x[2] for x in hit if x[2]))
+        confs = [x[3] for x in hit if x[3] is not None]
+        return flag, max((flag_level(x[2]) for x in hit), default=0), (min(confs) if confs else None)
 
     def on_easy_select(self, _):
         s = self.etree.selection()
@@ -7353,6 +7505,8 @@ class App(_TkBase):
              "英語版: " + med(self.en_var.get()),
              "日本語: " + med(self.jp_var.get()) + f" / 使った音声 {self.jp_ast.get()}番",
              "出力: " + med(out), ""]
+        if getattr(self.media.get("jp"), "lr_note", ""):
+            L[-1:] = ["※ 日本語の録画は、左右で音が大きく違います(二か国語音声かもしれません)", ""]
         if issues is None:
             L.append("■ 自動チェックはできませんでした")
         elif issues:
@@ -7366,7 +7520,9 @@ class App(_TkBase):
             je = x["jp_end"] if x.get("jp_end") is not None else x["jp_start"] + (x["en_end"] - x["en_start"])
             L.append(f"  {x['en_start']:.2f}〜{x['en_end']:.2f} → {x['jp_start']:.2f}〜{je:.2f}"
                      + (" 伸縮" if x.get("jp_end") is not None else "") + (" 頭詰め" if x.get("trim_s") else "")
-                     + (" 末尾詰め" if x.get("trim_e") else "") + (f" / {x['flag']}" if x.get("flag") else ""))
+                     + (" 末尾詰め" if x.get("trim_e") else "")
+                     + (f" / 一致度 {x['conf']:.0f}" if x.get("note") == "自動" and x.get("conf") else "")
+                     + (f" / {x['flag']}" if x.get("flag") else ""))
         if getattr(self, "_align_unused", None):
             L.append("  使わなかった日本語: " + ", ".join(f"{a:.1f}〜{b:.1f}" for a, b in self._align_unused))
         L += ["", "■ 合成に使った区間 (英語版 → 日本語録画)"]
@@ -7514,6 +7670,92 @@ class App(_TkBase):
         messagebox.showinfo("記録しました", f"{f.name} に記録しました。{note}\n\n"
                             "新しい版に更新したあと、「更新・設定」→「記録と比べる」で、同じ結果になるか確かめられます。")
 
+    def _record_failure(self):
+        """合っていない所を、時刻つきで記録する(失敗の記録)。合わせ方や出力は変えない。"""
+        if not all(self.media.values()) or not self.segs:
+            messagebox.showinfo("合わない所を記録", "先に、英語版と日本語の録画を読み込んで、「自動で合わせる」をしてください。")
+            return
+        fe, fj = self.fps("en"), self.fps("jp")
+        w = tk.Toplevel(self)
+        w.title("合わない所を記録")
+        w.transient(self)
+        w.resizable(False, False)
+        fr = ttk.Frame(w, padding=12)
+        fr.pack(fill="both", expand=True)
+        tk.Label(fr, justify="left", anchor="w", wraplength=520, text=(
+            "合っていない所を記録します。記録はこのパソコンの中だけに残ります(動画の名前と場所が入ります)。\n"
+            "手動調整タブで、英語版のカーソルを「おかしい所」に、日本語のカーソルを「そこに来るはずの音」に置いてから開くと、時刻が入ります。")
+                 ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        v_en = tk.StringVar(value=tc(max(self.tr["en"].cursor, 0.0)))
+        v_jp = tk.StringVar(value=tc(self.tr["jp"].cursor))
+        v_know = tk.BooleanVar(value=False)
+        v_kind = tk.StringVar(value=FAIL_KINDS[0])
+        v_memo = tk.StringVar()
+        ttk.Label(fr, text="おかしい所 (英語版の時刻)").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(fr, textvariable=v_en, width=16).grid(row=1, column=1, sticky="w")
+        ttk.Label(fr, text="どうおかしいか").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Combobox(fr, textvariable=v_kind, values=FAIL_KINDS, state="readonly", width=30).grid(row=2, column=1, columnspan=2, sticky="w")
+        ttk.Checkbutton(fr, text="正しい位置が分かる (日本語の録画の時刻)", variable=v_know).grid(row=3, column=0, sticky="w", pady=3)
+        e_jp = ttk.Entry(fr, textvariable=v_jp, width=16)
+        e_jp.grid(row=3, column=1, sticky="w")
+        ttk.Label(fr, text="メモ (任意)").grid(row=4, column=0, sticky="w", pady=3)
+        ttk.Entry(fr, textvariable=v_memo, width=46).grid(row=4, column=1, columnspan=2, sticky="w")
+        tk.Label(fr, fg="#667", justify="left", anchor="w", wraplength=520, text=(
+            "「正しい位置が分かる」にチェックを入れると、新しい版でその位置に合うようになったかを確かめられます。"
+            "分からないときは外したままで構いません(結果が変わったかどうかだけを見ます)。")).grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 8))
+
+        def save():
+            try:
+                t_en = parse_tc(v_en.get(), fe)
+                t_jp = parse_tc(v_jp.get(), fj) if v_know.get() else None
+            except (ValueError, TypeError):
+                messagebox.showwarning("合わない所を記録", "時刻は 00:01:23.456 の形で入れてください。", parent=w)
+                return
+            try:
+                f, n = self._save_failure(t_en, t_jp, v_kind.get(), v_memo.get().strip())
+            except OSError as ex:
+                messagebox.showerror("記録できません", str(ex), parent=w)
+                return
+            w.destroy()
+            self.say(f"合わない所を記録しました ({f.name}、この素材で {n} か所目)")
+            messagebox.showinfo("記録しました", f"{f.name} に記録しました(この素材で {n} か所目)。\n\n"
+                                "新しい版に更新したあと、「更新・設定」→「記録と比べる」で、直ったかどうかを確かめられます。")
+        bf = ttk.Frame(fr)
+        bf.grid(row=6, column=0, columnspan=3, sticky="e")
+        ttk.Button(bf, text="記録する", command=save).pack(side="left", padx=4)
+        ttk.Button(bf, text="やめる", command=w.destroy).pack(side="left")
+        self._fail_dialog = (w, v_en, v_jp, v_know, v_kind, v_memo, save)       # 動作確認用
+
+    def _save_failure(self, t_en, t_jp, kind, memo):
+        """合わなかった所を1つ、記録のファイルに足す。戻り値: (ファイル, その素材で何か所目か)"""
+        jp_p = Path(self.jp_var.get())
+        mode = getattr(self, "_align_mode", "音")
+        rows = segs_to_rows(self.segs)
+        auto = segs_to_rows(getattr(self, "_align_segs", []) or [])
+        hand = bool(self.auto_flags is None and self.items)
+        d = Path(__file__).resolve().parent / RECORD_DIR / FAIL_DIR
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / (re.sub(r'[\\/:*?"<>|]', "_", jp_p.stem) + (".json" if mode == "音" else "_映像.json"))
+        rec = None
+        if f.exists():
+            try:
+                rec = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rec = None
+        en_s, jp_s = str(Path(self.en_var.get()).resolve()), str(jp_p.resolve())
+        if not rec or rec.get("en") != en_s or rec.get("jp") != jp_s or int(rec.get("jp_ast", 0)) != int(self.jp_ast.get()):
+            rec = {"name": jp_p.stem, "en": en_s, "jp": jp_s, "jp_ast": int(self.jp_ast.get()), "mode": mode, "points": []}
+        flag, lv, conf = self._seg_level({"en_start": t_en, "en_end": t_en + 0.01}) if self.auto_flags is not None else ("", None, None)
+        rec["points"].append({
+            "en": round(float(t_en), 3), "jp_ok": None if t_jp is None else round(float(t_jp), 3),
+            "jp_got": (lambda v: None if v is None else round(v, 3))(jp_at(rows, t_en)),       # 記録したときに、そこへ出ていた日本語の時刻
+            "jp_auto": (lambda v: None if v is None else round(v, 3))(jp_at(auto, t_en)),      # 自動合わせの結果では(手で直す前)
+            "kind": kind, "memo": memo, "hand_edited": hand, "flag": flag, "level": lv, "conf": None if conf is None else round(conf, 1),
+            "version": APP_VERSION, "beta": BETA_BUILD if BETA_REVIEW else 0, "date": f"{datetime.now():%Y-%m-%d %H:%M}",
+            "segs": rows, "auto": auto})
+        write_text_safely(f, json.dumps(rec, ensure_ascii=False, indent=1))
+        return f, len(rec["points"])
+
     def _open_records(self):
         d = Path(__file__).resolve().parent / RECORD_DIR
         d.mkdir(exist_ok=True)
@@ -7527,7 +7769,7 @@ class App(_TkBase):
 
     def _regress_window(self):
         base = Path(__file__).resolve().parent
-        recs = load_records(base)
+        recs = load_records(base) + load_fail_records(base)
         if not recs:
             messagebox.showinfo("記録と比べる", "まだ記録がありません。\n\nかんたんタブで合成して、結果に問題がなければ「成功として記録」を押してください。")
             return
@@ -7867,6 +8109,7 @@ class App(_TkBase):
         def work():
             try:
                 m = {"en": Media(en, 0), "jp": Media(jp, ast)}
+                m["jp"].lr_note = lr_note(m["jp"])      # 二か国語音声かもしれないとき、知らせる(調べるだけ)
             except Exception as ex:  # noqa: BLE001
                 err = getattr(ex, "stderr", b"") or b""
                 msg = f"{ex}\n{err.decode(errors='ignore')[-500:] if isinstance(err, bytes) else err}"
@@ -7921,8 +8164,12 @@ class App(_TkBase):
             self.run_auto()
         else:
             self.pbar.config(value=0)
-            self.auto_msg.config(text="読み込みました。「自動で合わせる」を押すと、自動で合わせます。\n(手動で合わせる場合は「手動調整」タブへ)", fg="#333")
+            note = getattr(m["jp"], "lr_note", "")
+            self.auto_msg.config(text="読み込みました。「自動で合わせる」を押すと、自動で合わせます。\n(手動で合わせる場合は「手動調整」タブへ)"
+                                 + ("\n" + note if note else ""), fg="#8a5a00" if note else "#333")
             self._speed_hint()
+            if note:
+                self.say("⚠ 日本語の録画は、二か国語音声かもしれません(左右で音が大きく違います)")
 
     # ---------- カーソル ----------
     def fps(self, k):
@@ -8643,6 +8890,9 @@ class App(_TkBase):
         te.bands = [(s["en_start"], s["en_end"], i) for i, s in enumerate(self.segs)]
         tj.bands = [(s["jp_start"], s["jp_end"] if s["jp_end"] is not None else s["jp_start"] + s["en_end"] - s["en_start"], i)
                     for i, s in enumerate(self.segs)]
+        lv = [self._seg_level(s)[1] for s in self.segs] if self.auto_flags is not None else []
+        te.levels = [(a, b, lv[i]) for a, b, i in te.bands] if lv else []
+        tj.levels = [(a, b, lv[i]) for a, b, i in tj.bands] if lv else []
         for t in self.tr.values():
             t.sel = None
             t.redraw(fast)
