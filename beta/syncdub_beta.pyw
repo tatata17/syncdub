@@ -797,7 +797,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 58       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 59       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -9356,7 +9356,41 @@ class App(_TkBase):
         self.say("合成完了" if ok else "合成に失敗しました")
 
 
+def relaunch_without_console(argv=None, exe=None, platform=None, env=None, popen=subprocess.Popen, has_console=None, wait=1.5):
+    """Windows で .pyw が「黒い画面つきの Python (python.exe)」で開かれたとき、黒い画面なしの pythonw.exe で開き直す。
+    開き直せたら True(呼んだ側は、そのまま終わる。黒い画面も一緒に閉じる)。何もしない・できなかったら False(そのまま起動を続ける)。
+    ・.pyw の関連付けが python.exe になっているパソコンがある(Microsoft Store 版の Python など)。ソフトの側では直せないので、開き直す
+    ・開き直した先では、環境変数 SYNCDUB_NO_RELAUNCH で、もう一度開き直さないようにする(ぐるぐる回らないように)
+    ・黒い画面を残したいとき(調べもの)は、SYNCDUB_NO_RELAUNCH=1 にして起動する
+    引数は、動作確認のために差し替えられるようにしてあるだけ。"""
+    argv = sys.argv if argv is None else argv
+    exe = Path(sys.executable or "") if exe is None else Path(exe)
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    # python.exe のほか、python3.exe / python3.12.exe のような名前でも開かれる(Microsoft Store 版)。相手は、同じ場所の pythonw….exe
+    if platform != "win32" or env.get("SYNCDUB_NO_RELAUNCH") or not re.fullmatch(r"python(3(\.\d+)?)?\.exe", exe.name.lower()):
+        return False
+    try:
+        if has_console is None:
+            import ctypes
+            has_console = bool(ctypes.windll.kernel32.GetConsoleWindow())
+        if not has_console:
+            return False
+        e2 = dict(env)
+        e2["SYNCDUB_NO_RELAUNCH"] = "1"
+        p = popen([str(exe.with_name("pythonw" + exe.name[6:]))] + list(argv), env=e2, close_fds=True)
+        try:
+            code = p.wait(timeout=wait)     # すぐ終わってしまったら、開き直しは失敗(pythonw.exe が壊れている、など)
+        except subprocess.TimeoutExpired:
+            return True                     # 動き続けている = 開き直せた
+        return code == 0
+    except Exception:  # noqa: BLE001  (pythonw.exe がない、起動できない、など。あきらめて、このまま起動する)
+        return False
+
+
 if __name__ == "__main__":
+    if relaunch_without_console():
+        sys.exit(0)
     install_exception_log()
     set_taskbar_identity()
     app = App()
