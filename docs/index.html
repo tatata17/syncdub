@@ -118,6 +118,7 @@ td:first-child{min-width:8.5em}
 
 /* 小さなカード */
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+.cards.wide{grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr))}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;box-shadow:var(--shadow)}
 .card h4{margin:0 0 4px;font-size:15px;color:var(--accent)}
 .card p{margin:0;font-size:14.5px;line-height:1.7}
