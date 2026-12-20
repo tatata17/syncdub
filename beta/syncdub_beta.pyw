@@ -911,7 +911,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 61       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 62       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -1350,15 +1350,25 @@ class LightMedia:
         self.x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768
 
 
-def xcorr_find(ref, ref_t, tgt, tgt_t, win=8.0, search=60.0):
+def xcorr_find(ref, ref_t, tgt, tgt_t, win=8.0, search=60.0, rate=1.0):
     """ref の [ref_t, ref_t+win] に最も似た音を tgt の tgt_t±search から探す。
-    戻り値: (見つかった時刻, 正規化相関, 突出度z)"""
+    rate: 速さの違う版(PAL版)どうしのとき、「tgt の時間 ÷ ref の時間」。tgt の音を、ref と同じ速さに読みかえてから比べる
+          (回転数を変えるのと同じ読みかえなので、音の高さも一緒にそろう。PAL版がふつうの早回しで作られている場合に合う)。
+    戻り値: (見つかった時刻(tgt の時刻), 正規化相関, 突出度z)"""
     a = ref.slice(ref_t, ref_t + win).astype(np.float64)
     if len(a) < SR or np.abs(a).max() < 1e-4:
         return None
     a = a - a.mean()
     s0 = tgt_t - search
-    b = tgt.slice(s0, tgt_t + search + win).astype(np.float64)
+    step = 1.0
+    if abs(rate - 1.0) > 1e-6:
+        raw = tgt.slice(s0, tgt_t + search + win * rate).astype(np.float64)
+        if len(raw) < 2:
+            return None
+        step = float(rate)                      # 読みかえた音の1サンプル = tgt の step サンプル
+        b = np.interp(np.arange(int((len(raw) - 1) / step)) * step, np.arange(len(raw)), raw)
+    else:
+        b = tgt.slice(s0, tgt_t + search + win).astype(np.float64)
     n = len(a)
     if len(b) <= n:
         return None
@@ -1369,7 +1379,7 @@ def xcorr_find(ref, ref_t, tgt, tgt_t, win=8.0, search=60.0):
     nc = c / loc
     k = int(nc.argmax())
     z = (nc[k] - nc.mean()) / (nc.std() + 1e-9)
-    return s0 + k / SR, float(nc[k]), float(z)
+    return s0 + k * step / SR, float(nc[k]), float(z)
 
 
 # ------------------------------------------------------------------ 自動検出
@@ -5009,7 +5019,7 @@ def _mmss(t):
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
-def output_check(path, sr=8000, cuts=(), ramps=()):
+def output_check(path, sr=8000, cuts=(), ramps=(), alt=0.0):
     """書き出した動画の日本語音声(1本目)と英語音声(2本目)を比べて、おかしそうな所を探す(合成後の自動チェック用)。
     cuts: 区間の切れ目(出力の時刻)。ひと続きの区間の中では日本語の音は切れ目なくつながっているので、
           前後が合っているのに途中の1か所だけずれる、ということは起きない(測定の外れとして扱う)。
@@ -5024,7 +5034,7 @@ def output_check(path, sr=8000, cuts=(), ramps=()):
             raws.append(np.frombuffer(r.stdout, dtype=np.int16))   # 長い動画でもメモリを食わないよう、16ビットのまま持つ(計算する所だけ変換)
     except Exception as ex:  # noqa: BLE001
         return None, [f"出力を読めませんでした: {ex}"]
-    return check_tracks(raws[0], raws[1], sr, cuts, ramps=ramps)
+    return check_tracks(raws[0], raws[1], sr, cuts, ramps=ramps, alt=alt)
 
 
 SPEED_PAL = 25.0 / (24000.0 / 1001.0)      # PAL版の速さ(約 1.0427 倍)
@@ -5172,8 +5182,78 @@ def align_speed(en, jp, by_video, q, progress=lambda f, m: None, cache=None):
     return segs, info
 
 
-def check_tracks(j_all, e_all, sr, cuts=(), stats=None, ramps=()):
-    """output_check の中身。日本語と英語の音(16ビットの配列)を比べる。stats に辞書を渡すと、数字の結果も入れる。"""
+def _flux_long(x, fs, pitch=1.0, block=60.0):
+    """_flux と同じもの(帯域ごとの音の立ち上がり。1秒に200コマ)を、長い音でもメモリを食わないよう、block 秒ずつ作る。
+    pitch: 音の高さをこの倍率だけ上げたものとして、帯域を数える(コマの時刻は変えない)。高さの違う2つの音を比べるとき、
+           低いほうに「相手の高さ ÷ 自分の高さ」を入れると、同じ音が同じ帯域に入る。中身は、音を pitch 倍の速さで読みかえて
+           (高さが上がる)、コマを切り出す間隔を 1/pitch に詰めているだけ。"""
+    hop, n = fs / 200.0 / pitch, 128
+    K = int((len(x) / pitch - n) // hop) + 1 if len(x) / pitch > n else 0
+    if K < 2:
+        return np.zeros((32, 0))
+    step = int(block * 200)
+    mags = []
+    for k0 in range(0, K, step):
+        st = np.round(np.arange(k0, min(k0 + step, K)) * hop).astype(np.int64)      # 読みかえた音の中での、各コマの開始位置
+        L = int(st[-1] - st[0]) + n
+        pos = (st[0] + np.arange(L)) * pitch
+        i0, i1 = int(pos[0]), min(int(pos[-1]) + 2, len(x))
+        seg = x[i0:i1].astype(np.float32)
+        xr = seg[: L] if pitch == 1.0 else np.interp(pos - i0, np.arange(len(seg)), seg).astype(np.float32)
+        if len(xr) < L:
+            xr = np.pad(xr, (0, L - len(xr)))
+        idx = (st - st[0])[:, None] + np.arange(n)[None, :]
+        mg = np.abs(np.fft.rfft(xr[idx] * np.hanning(n).astype(np.float32), axis=1))[:, 1:65]
+        mags.append(mg.reshape(len(mg), 32, 2).sum(2).astype(np.float32))
+    mag = np.concatenate(mags)
+    mag = np.log1p(mag / (float(np.median(mag)) * 4 + 1e-9))
+    return np.maximum(np.diff(mag, axis=0), 0.0).T
+
+
+FLUX_Z_GOOD = 8.0       # 立ち上がりで測るとき、「測れた」とする突出度。波形で測るときの「一致 0.25」に当たる(flux_lags は、この値を 0.25 に直して返す)
+
+
+def flux_lags(j, e, sr, pitch=1.0):
+    """check_tracks の「ずれ」を、波形ではなく音の立ち上がり(_flux)で測る版。6秒ごとに、日本語を前後3秒動かして、いちばん合う位置を見る。
+    日本語と英語で音の高さが違うとき(英語版が PAL版で、日本語の高さを変えずに速さだけ合わせたとき)は、波形どうしでは合わない。
+    立ち上がりの時刻は高さが違っても同じなので、こちらなら測れる。細かさは 1/200秒。
+    pitch: 英語の音の高さ ÷ 日本語の音の高さ。高さをそろえてから帯域を数えるので、和音のようなはっきりした高さの音でも合う。
+    戻り値は check_tracks の lags と同じ形 [(窓の開始, ずれ, 一致, ずれなしの近くの一致)]。一致は、突出度を「0.25 = 測れた」の物差しに直したもの。"""
+    n = min(len(j), len(e))
+    Fe = _flux_long(e[:n], sr, 1.0 / pitch if pitch < 1.0 else 1.0)        # 低いほうを、高いほうに合わせて読む(上げる方向だけ使う)
+    Fj = _flux_long(j[:n], sr, pitch if pitch > 1.0 else 1.0)
+    FPS = 200
+    W, R, T = 6 * FPS, 3 * FPS, min(Fe.shape[1], Fj.shape[1])
+    out = []
+    for s0 in range(0, T - W, W):
+        a = Fe[:, s0: s0 + W]
+        a = a - a.mean(1, keepdims=True)
+        na = float(np.linalg.norm(a))
+        b0, b1 = max(0, s0 - R), min(T, s0 + W + R)
+        b = Fj[:, b0:b1]
+        b = b - b.mean(1, keepdims=True)
+        if na < 1e-6 or float(np.linalg.norm(b)) < 1e-6:
+            continue
+        m = 1 << int(np.ceil(np.log2(W + b.shape[1])))
+        cc = np.fft.irfft(np.fft.rfft(b, m, axis=1) * np.conj(np.fft.rfft(a, m, axis=1)), m, axis=1)[:, : b.shape[1] - W + 1].sum(0)
+        e2 = np.concatenate([[0.0], np.cumsum((b ** 2).sum(0))])
+        c = cc / (np.sqrt(np.maximum(e2[W:] - e2[:-W], 1e-9)) * na)
+        sd = float(c.std()) + 1e-9
+        z = (c - float(np.median(c))) / sd
+        i = int(np.argmax(c))
+        i0 = s0 - b0
+        w0 = int(0.04 * FPS)
+        near0 = float(z[max(i0 - w0, 0): i0 + w0 + 1].max()) if 0 <= i0 < len(z) else 0.0
+        k = 0.25 / FLUX_Z_GOOD
+        out.append((s0 / FPS, (i - i0) / FPS, min(float(z[i]) * k, 1.0), min(max(near0, 0.0) * k, 1.0)))
+    return out
+
+
+def check_tracks(j_all, e_all, sr, cuts=(), stats=None, ramps=(), alt=0.0):
+    """output_check の中身。日本語と英語の音(16ビットの配列)を比べる。stats に辞書を渡すと、数字の結果も入れる。
+    alt: 速さの違う版(PAL版)を合わせたときの、速さの比(日本語の時間 ÷ 英語の時間。0 = 同じ速さ)。
+         日本語の高さを変えずに速さだけ合わせた出来上がりは、英語と音の高さが違うので、波形では測れない。
+         波形で測れた所が少なければ、音の立ち上がりで測り直す(flux_lags。高さが比のぶん違う場合と、同じ場合の両方を試す)。"""
     j, e = j_all, e_all
     n = min(len(j), len(e))
     j, e = j[:n], e[:n]
@@ -5250,7 +5330,8 @@ def check_tracks(j_all, e_all, sr, cuts=(), stats=None, ramps=()):
         a = a - a.mean()
         m = 1 << int(np.ceil(np.log2(len(a) + len(b))))
         cc = np.fft.irfft(np.fft.rfft(b, m) * np.conj(np.fft.rfft(a, m)), m)[: len(b) - len(a) + 1]
-        en_ = np.sqrt(np.maximum(np.convolve(b ** 2, np.ones(len(a)), "valid"), 1e-9)) * float(np.linalg.norm(a))
+        e2 = np.concatenate([[0.0], np.cumsum(b ** 2)])     # 窓の中の音の大きさ(足し上げの差で出す。たたみ込みで出すより、ずっと速い)
+        en_ = np.sqrt(np.maximum(e2[len(a):] - e2[: -len(a)], 1e-9)) * float(np.linalg.norm(a))
         c = cc / en_
         i = int(np.argmax(c))
         i0 = s0 - b0
@@ -5259,6 +5340,15 @@ def check_tracks(j_all, e_all, sr, cuts=(), stats=None, ramps=()):
         w0 = int(0.04 * sr)
         near0 = float(c[max(i0 - w0, 0): i0 + w0 + 1].max()) if 0 <= i0 < len(c) else 0.0
         lags.append((s0 / sr, (i - i0) / sr, float(c[i]), near0))
+    if alt:
+        ng = lambda L_: sum(1 for x in L_ if x[2] >= 0.25)  # noqa: E731
+        if ng(lags) < 0.5 * max(len(lags), 1):              # 波形で半分も測れていないときだけ
+            fl = max((flux_lags(j, e, sr, p) for p in (float(alt), 1.0)), key=ng)
+        else:
+            fl = []
+        if ng(fl) > ng(lags):
+            lags = fl
+            notes.append("日本語と英語で音の高さが違うため、ずれは「音の立ち上がり」で測りました(細かさは 0.005秒。一致の数字は目安です)")
     if src_gaps:
         notes.append("日本語の録画の元の音にある短い無音(区間のつなぎ目ではないので、合成でできたものではありません): " + " ".join(src_gaps[:30]))
     good = [x for x in lags if x[2] >= 0.25]
@@ -7736,12 +7826,13 @@ class App(_TkBase):
 
         segs_now = [dict(x) for x in self.segs]
         ramps = stretch_ramps(segs_now, SPEED_MODES[self.speed_key()][1])
+        alt_check = SPEED_MODES[self.speed_key()][1] if self.speed_key() else 0.0     # 速さの違う版(PAL版): 波形で測れなければ、音の立ち上がりで測る
         med = dict(self.media)
         self._beta_virtual = None
 
         def work():
             try:
-                issues, notes = output_check(out, cuts=cuts, ramps=ramps)
+                issues, notes = output_check(out, cuts=cuts, ramps=ramps, alt=alt_check)
             except Exception as ex:  # noqa: BLE001
                 issues, notes = None, [f"チェック中にエラー: {ex}"]
             try:      # 記録用: 合成せずに測った数字も取っておく(回帰チェックは、この数字と比べる)
@@ -8908,7 +8999,8 @@ class App(_TkBase):
         it = self.items[h[1]]
         o = "jp" if k == "en" else "en"
         try:
-            r = xcorr_find(self.media[o], it[o], self.media[k], it[k], 2.0, 0.3)
+            q = SPEED_MODES[self.speed_key()][1]        # 速さの違う版(PAL版)のときは、動かした側を、相手と同じ速さに読みかえて比べる
+            r = xcorr_find(self.media[o], it[o], self.media[k], it[k], 2.0, 0.3, rate=q if k == "jp" else 1.0 / q)
         except Exception:
             r = None
         # 探す幅が ±0.3秒と狭いので、突出度は当てにならない(正しい位置でも 3 前後)。相関の高さだけで決める
@@ -8987,7 +9079,7 @@ class App(_TkBase):
             return
         te, tj = self.tr["en"].cursor, self.tr["jp"].cursor
         if self.refine_v.get():
-            r = xcorr_find(self.media["en"], te, self.media["jp"], tj, 2.0, 0.3)
+            r = xcorr_find(self.media["en"], te, self.media["jp"], tj, 2.0, 0.3, rate=SPEED_MODES[self.speed_key()][1])
             if r and r[2] > 8:
                 tj = r[0]
                 self.set_cursor("jp", tj)
@@ -9266,10 +9358,11 @@ class App(_TkBase):
         win, srch = self._params()
         t_en, t_jp = self.tr["en"].cursor, self.tr["jp"].cursor
         off = 0.0
+        rate = SPEED_MODES[self.speed_key()][1]
         self.say("解析中…")
 
         def work():
-            r = xcorr_find(en, t_en - off, jp, t_jp - off, win, srch)
+            r = xcorr_find(en, t_en - off, jp, t_jp - off, win, srch, rate=rate)
             if r:
                 r = (r[0] + off, r[1], r[2])
             self.q.put(lambda: self._snap_done(r))

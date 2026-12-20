@@ -4,6 +4,7 @@
   python tools/selftest.py            … 全部のケース
   python tools/selftest.py 2 5        … 番号を指定したケースだけ
   python tools/selftest.py --official … syncdub.pyw (正式版) を試す。省くと beta/syncdub_beta.pyw
+  13番は、速さの違う版(PAL版)で、合成後の自動チェックと「音で微調整」が働くかのテスト
   12番は、映像を時刻で読み出す関数が、どの入れもの(mkv / ts / m2ts)でも言われた時刻のコマを返すかのテスト
   11番は自動合わせではなく、時刻の基準のテスト(音声と映像の開始時刻がちがう mkv / ts / m2ts で、読みこみと合成の位置がそろうか)
 
@@ -14,6 +15,7 @@
 実物の素材での回帰チェック(tools/regress.py)の代わりではなく、併用する。
 """
 import importlib.util
+import re
 import subprocess
 import sys
 import tempfile
@@ -170,6 +172,64 @@ KNOWN_NG = set()
 
 TB_NUM = 11       # 時刻の基準のテストの番号(自動合わせのケースの続き)
 TB_TOL = 0.001    # 波形の読みこみ・合成・試聴・部分読みこみの、時刻のくいちがいの許容差(秒)
+
+
+PC_NUM = 13       # PAL版の、合成後のチェックと音での微調整のテストの番号
+
+
+def pal_check(mod, tmp):
+    """速さの違う版(PAL版)で、合成後の自動チェックと、手動調整の「音で微調整」が働くかを確かめる。9番・10番と同じ音を使う。
+      (1) 音で微調整(xcorr_find の rate): 日本語の位置を 0.12秒・0.2秒ずらしたところから、正しい位置(0.002秒以内)に戻るか
+      (2) 合成後のチェック(output_check の alt): 正しく合わせた出来上がりで「問題なし」、かつ、ずれを測れているか
+      (3) 同じく、後ろの区間をわざと 0.3秒ずらした出来上がりで、ずれを見つけるか(測れていないだけの「問題なし」ではないことの確認)"""
+    import contextlib
+    import io
+    import json
+    ok, lines = True, []
+    for num, name, mk in cases():
+        if num not in (9, 10):
+            continue
+        en_x, jp_x, truth, _n, _m, q = mk()
+        pe, pj = tmp / f"pc_en{num}.mkv", tmp / f"pc_jp{num}.mkv"
+        write_media(pe, en_x)
+        write_media(pj, jp_x)
+        en, jp = mod.Media(str(pe)), mod.Media(str(pj))
+        errs = []
+        for s, e, j, r in truth:
+            te = s + 4.0
+            tj = j + (te - s) * r
+            for d in (0.12, -0.2):
+                a = mod.xcorr_find(en, te, jp, tj + d, 2.0, 0.3, rate=q)
+                b = mod.xcorr_find(jp, tj, en, te + d, 2.0, 0.3, rate=1.0 / q)
+                errs += [abs(a[0] - tj) if a and a[1] >= 0.35 else 9.0, abs(b[0] - te) if b and b[1] >= 0.35 else 9.0]
+        res = [f"音で微調整 {max(errs) * 1000:.1f}ms"]
+        bad = max(errs) > 0.002
+        segs, _info = mod.align_speed(en, jp, False, q)
+        for label, shift in (("正しい出来上がり", 0.0), ("0.3秒ずらした出来上がり", 0.3)):
+            out = tmp / f"pc_out{num}.mkv"
+            rows = [dict(en_start=x["en_start"], en_end=x["en_end"], jp_start=x["jp_start"], jp_end=x["jp_end"], fit="stretch") for x in segs]
+            rows[-1]["jp_start"] += shift * q
+            rows[-1]["jp_end"] += shift * q
+            proj = {"en_video": str(pe), "jp_media": str(pj), "output": str(out), "segments": rows}
+            if q < 1.0:                         # 日本語の録画が PAL版: 画面と同じく、高さも一緒に戻す。英語版が PAL版: 高さは変えない(英語と高さが違う出来上がり)
+                proj["jp_pitch"] = "follow"
+            (tmp / "pc_p.json").write_text(json.dumps(proj), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                mod.main([str(tmp / "pc_p.json")])
+            cuts = sorted({v for x in rows for v in (x["en_start"], x["en_end"])})
+            issues, notes = mod.output_check(str(out), cuts=cuts, ramps=mod.stretch_ramps(rows, q), alt=q)
+            m = re.search(r"ずれを測れた所 (\d+) か所", " ".join(notes))
+            n_meas = int(m.group(1)) if m else 0
+            lag = [x for x in (issues or []) if "遅れて" in x or "早く" in x]
+            if shift:
+                bad |= not lag
+                res.append(f"{label}: ずれの指摘 {len(lag)} 件" + (f" ({lag[0][:40]}…)" if lag else ""))
+            else:
+                bad |= bool(issues) or n_meas < 4
+                res.append(f"{label}: 問題 {len(issues or [])} 件・測れた所 {n_meas} か所")
+        ok &= not bad
+        lines.append(f"    {'OK' if not bad else 'NG'}: {name}  " + " / ".join(res))
+    return ok, lines
 
 
 VT_NUM = 12       # 映像の読み出し位置のテストの番号
@@ -392,6 +452,16 @@ def main():
             fixed += ok and known
             print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {num}. {name}  ({time.time() - t0:.1f}秒)"
                   + ("  ← 通るようになりました。KNOWN_NG から外してください" if ok and known else ""))
+            print("\n".join(lines))
+        if not want or PC_NUM in want:
+            t0 = time.time()
+            known = "rate" not in mod.xcorr_find.__code__.co_varnames     # この対処が入る前の版は、PAL版で測れない・寄せられない
+            try:
+                ok, lines = (False, ["    (この版は、PAL版でのチェックと微調整に対応していません)"]) if known else pal_check(mod, tmp)
+            except Exception as e:
+                ok, lines = False, [f"    NG: {type(e).__name__}: {e}"]
+            ng += (not ok) and not known
+            print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {PC_NUM}. PAL版: 合成後のチェックと、音で微調整  ({time.time() - t0:.1f}秒)")
             print("\n".join(lines))
         if not want or VT_NUM in want:
             t0 = time.time()
