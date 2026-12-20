@@ -204,6 +204,76 @@ def input_start_shift(path, maps):
     return v
 
 
+_SRC_KIND = {}
+TS_PREROLL = 2.0      # TS 系の映像を途中から読むとき、目当ての位置よりこの秒数だけ手前から読み始める(キーフレームを1つは含めるため)
+
+
+def source_kind(path):
+    """(TS 系の入れものか, 映像があるか, 音声があるか)。TS 系 = mpegts(ts / m2ts) と mpeg(VOB / mpg)。分からなければ (False, True, True)。
+    TS 系は、途中から読む(-ss)ときに気をつけることが2つあるので、見分ける(video_read_cmd / KEEP_STREAMS)。"""
+    key = str(path)
+    try:
+        key = (key, os.path.getmtime(path), os.path.getsize(path))
+    except OSError:
+        pass
+    if key not in _SRC_KIND:
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:stream=codec_type", "-of", "json", str(path)],
+                               capture_output=True, timeout=120, **({"creationflags": 0x08000000} if sys.platform == "win32" else {}))
+            d = json.loads(r.stdout.decode("utf-8", "ignore") or "{}")
+            names = str(d.get("format", {}).get("format_name", "")).split(",")
+            kinds = [x.get("codec_type") for x in d.get("streams", [])]
+            _SRC_KIND[key] = (any(n in ("mpegts", "mpeg") for n in names), "video" in kinds, "audio" in kinds)
+        except Exception:  # noqa: BLE001
+            _SRC_KIND[key] = (False, True, True)
+    return _SRC_KIND[key]
+
+
+# TS 系の入力から、映像だけ・音声だけを -ss つきで読むと、ffmpeg が時刻の基準を動かし(input_start_shift)、読み始める位置が不規則にずれる
+# (音声: 位置がずれて長さも足りない / 映像: コンテナの開始時刻の分だけ遅れて、同じコマが続く)。
+# 読まないほうのストリームも「中身そのままで捨てる」出力として使っておくと、基準がコンテナの開始時刻のままになる。
+# 出力が2つになるので、入力に -t を付けて読む長さを切ること(付けないと、ファイルの終わりまで読んでしまう)。1つ目の出力は pipe:1 と書く。
+def keep_streams(path, video=True, audio=True):
+    ts, has_v, has_a = source_kind(path)
+    if not ts:
+        return []
+    maps = (["-map", "0:v?"] if video and has_v else []) + (["-map", "0:a?"] if audio and has_a else [])
+    return maps + ["-c", "copy", "-f", "null", "-"] if maps else []
+
+
+def video_read_cmd(path, ss, dur, vf, out, one=False, pre=()):
+    """映像を「コンテナの開始から ss 秒」の所から読む ffmpeg のコマンドを作る。
+    dur: 読む長さ(None = 最後まで)。vf: フィルター。out: 出力側の引数(最後の "-" は標準出力)。one: 1コマだけ読む。pre: -i より前に足す引数。
+    ・ふつうの入れもの(mkv / mp4 など)は、今までと同じコマンド。
+    ・TS 系は、(1) 音声も使っていることにして時刻の基準を動かさない (2) 目当てより TS_PREROLL 秒手前から読んで、フィルターで目当ての位置まで捨てる。
+      (2) をしないと、目当ての位置の「次の」キーフレームから始まってしまい、最初の最大1つ分の GOP(0.5秒ほど)が、同じコマで埋まる。
+    ・最初から最後まで読むとき(ss = 0, dur = None)は、最初のコマを 0秒に置く(映像が遅れて始まるファイルで、同じコマで埋まらないように)。"""
+    ts, _has_v, has_a = source_kind(path)
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *pre]
+    out = list(out)
+    if ss <= 0 and dur is None and not one:
+        return cmd + ["-i", str(path), "-an", "-sn", "-vf", "setpts=PTS-STARTPTS," + vf] + out
+    if not ts:
+        if ss > 0:
+            cmd += ["-ss", f"{ss:.4f}"]
+        if dur is not None:
+            cmd += ["-t", f"{dur:.4f}"]
+        return cmd + ["-i", str(path)] + (["-frames:v", "1"] if one else ["-an", "-sn"]) + ["-vf", vf] + out
+    if dur is None:
+        dur = 0.5 if one else None
+    s0 = max(ss - TS_PREROLL, 0.0)
+    lead = max(ss, 0.0) - s0
+    if s0 > 0:
+        cmd += ["-ss", f"{s0:.4f}"]
+    if dur is not None:
+        cmd += ["-t", f"{dur + lead + 0.1:.4f}"]
+    tr = f"trim=start={lead:.4f}" + (f":duration={dur:.4f}" if dur is not None and not one else "") + ",setpts=PTS-STARTPTS,"
+    keep = ["-map", "0:a?", "-c", "copy", "-f", "null", "-"] if has_a and dur is not None else []
+    if out and out[-1] == "-":
+        out[-1] = "pipe:1"
+    return cmd + ["-i", str(path), "-map", "0:v:0", "-sn", "-vf", tr + vf] + (["-frames:v", "1"] if one else []) + out + keep
+
+
 def audio_streams(info):
     return [s for s in info["streams"] if s["codec_type"] == "audio"]
 
@@ -841,7 +911,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 60       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 61       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -1188,8 +1258,7 @@ class Media:
                 # ほかのストリームも「使っている」ことにしておくと、コンテナの開始時刻が基準のままになる(読むだけなので、時間はかからない)
                 r = subprocess.run(
                     ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{ta + self.voff:.4f}", "-t", f"{tb - ta:.4f}", "-i", path,
-                     "-map", f"0:a:{self.astream}", "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1",
-                     "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "null", "-"],
+                     "-map", f"0:a:{self.astream}", "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1", *keep_streams(path)],
                     capture_output=True, check=True, **NOWIN).stdout
                 self.chunks.append((int(round((ta - self.a_origin) * SR)), np.frombuffer(r, dtype=np.int16).astype(np.float32) / 32768))
             self.x = np.zeros(0, np.float32)
@@ -1254,10 +1323,8 @@ class Media:
     # --- フレーム ---
     def frame_png(self, t, width=192):
         ts = max(0.0, t + self.voff)
-        r = subprocess.run(
-            ["ffmpeg", "-v", "error", "-ss", f"{ts:.4f}", "-i", self.path, "-frames:v", "1",
-             "-vf", f"scale={width}:-2", "-f", "image2pipe", "-vcodec", "png", "-"],
-            capture_output=True, **NOWIN)
+        r = subprocess.run(video_read_cmd(self.path, ts, None, f"scale={width}:-2", ["-f", "image2pipe", "-vcodec", "png", "-"], one=True),
+                           capture_output=True, **NOWIN)
         return r.stdout
 
 
@@ -1351,8 +1418,8 @@ def enable_multiselect(tree, on_delete=None):
 
 def _thumb(m, t, W=48, H=36):
     """時刻 t(映像の先頭=0)の画面を、小さな白黒画像にして返す。取れない・真っ暗なときは None。"""
-    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t + m.voff):.3f}", "-i", m.path, "-frames:v", "1",
-                        "-vf", f"scale={W}:{H},format=gray", "-f", "rawvideo", "-"], capture_output=True, **NOWIN)
+    r = subprocess.run(video_read_cmd(m.path, max(0.0, t + m.voff), None, f"scale={W}:{H},format=gray", ["-f", "rawvideo", "-"], one=True),
+                       capture_output=True, **NOWIN)
     if len(r.stdout) != W * H:
         return None
     a = np.frombuffer(r.stdout, np.uint8).astype(np.float32).reshape(H, W)
@@ -2688,18 +2755,13 @@ def _content_box(path):
 def _thumbs_box(path, fps, box, ss=0.0, dur=None):
     """_thumbs_fps と同じだが、黒帯を除いた範囲(box)だけを見る。"""
     W, H = 48, 36
-    cmd = ["ffmpeg", "-v", "error"]
-    if ss > 0:
-        cmd += ["-ss", f"{ss:.4f}"]
-    if dur is not None:
-        cmd += ["-t", f"{dur:.4f}"]
     cr = f"crop={box[0]}:{box[1]}:{box[2]}:{box[3]}," if box else ""
-    tail = ["-i", path, "-an", "-sn", "-vf", f"fps={fps},{cr}scale={W}:{H},format=gray", "-f", "rawvideo", "-"]
+    vf, out = f"fps={fps},{cr}scale={W}:{H},format=gray", ["-f", "rawvideo", "-"]
     r = None
     if dur is None:      # 全体を読むときは、使えればGPUで速くする
-        r = subprocess.run(cmd + ["-hwaccel", "auto"] + tail, capture_output=True, **NOWIN)
+        r = subprocess.run(video_read_cmd(path, ss, dur, vf, out, pre=["-hwaccel", "auto"]), capture_output=True, **NOWIN)
     if r is None or r.returncode != 0 or len(r.stdout) < W * H:     # GPUで読めなかった・途中で止まったときは、ふつうに読み直す
-        r = subprocess.run(cmd + tail, capture_output=True, **NOWIN)
+        r = subprocess.run(video_read_cmd(path, ss, dur, vf, out), capture_output=True, **NOWIN)
     n = len(r.stdout) // (W * H)
     a = np.frombuffer(r.stdout[: n * W * H], np.uint8).reshape(n, W * H).astype(np.float32)
     sd = a.std(1)
@@ -3785,13 +3847,8 @@ def _thumbs_fps(path, fps, ss=0.0, dur=None):
     """動画の ss 秒から dur 秒分(省略すると最後まで)を、1秒に fps コマの小さな白黒画像にして返す。
     戻り値: (正規化した画像 (N,1728), 使えるか (N,))"""
     W, H = 48, 36
-    cmd = ["ffmpeg", "-v", "error"]
-    if ss > 0:
-        cmd += ["-ss", f"{ss:.4f}"]
-    if dur is not None:
-        cmd += ["-t", f"{dur:.4f}"]
-    cmd += ["-i", path, "-an", "-sn", "-vf", f"fps={fps},scale={W}:{H},format=gray", "-f", "rawvideo", "-"]
-    r = subprocess.run(cmd, capture_output=True, **NOWIN)
+    r = subprocess.run(video_read_cmd(path, ss, dur, f"fps={fps},scale={W}:{H},format=gray", ["-f", "rawvideo", "-"]),
+                       capture_output=True, **NOWIN)
     n = len(r.stdout) // (W * H)
     a = np.frombuffer(r.stdout[: n * W * H], np.uint8).reshape(n, W * H).astype(np.float32)
     sd = a.std(1)
@@ -5723,8 +5780,8 @@ class ReviewWindow(tk.Toplevel):
             png = self.cache.get(key)
             if png is None:
                 try:
-                    png = _subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", path, "-frames:v", "1",
-                                           "-vf", f"scale={self.W}:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                    png = _subprocess.run(video_read_cmd(path, max(0.0, t), None, f"scale={self.W}:-2",
+                                                         ["-f", "image2pipe", "-c:v", "png", "-"], one=True),
                                           capture_output=True, **NOWIN).stdout or b""
                 except Exception:  # noqa: BLE001
                     png = b""
@@ -6557,8 +6614,8 @@ class App(_TkBase):
                 png = self._cm_thumb_cache.get(key)
                 if png is None:
                     try:
-                        r = _subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t + voff):.3f}", "-i", p, "-frames:v", "1",
-                                             "-vf", f"scale={W}:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                        r = _subprocess.run(video_read_cmd(p, max(0.0, t + voff), None, f"scale={W}:-2",
+                                                           ["-f", "image2pipe", "-c:v", "png", "-"], one=True),
                                             capture_output=True, **NOWIN)
                         png = r.stdout or b""
                     except Exception:  # noqa: BLE001
@@ -8542,7 +8599,7 @@ class App(_TkBase):
         def work():
             try:
                 run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-t", "20", "-i", m.path,
-                     "-map", f"0:a:{m.astream}", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav],
+                     "-map", f"0:a:{m.astream}", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav, *keep_streams(m.path)],
                     timeout=60, stdin=subprocess.DEVNULL)
                 ok, err = True, ""
             except Exception as ex:  # noqa: BLE001

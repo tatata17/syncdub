@@ -1,1 +1,1 @@
-{"version": "2026.11.21.45", "beta": 60, "file": "beta/syncdub_beta.pyw", "sha256": "22bf2942d43e1e052de2936a60748531e766ee34fd219ac840cf68bb214afce7", "notes": "TS などの録画で、音声が映像より遅れて始まるときに、合成した日本語の音がその分だけ早く出るのを直しました(mkv / mp4 の録画は、もともと正しく合っています)"}
+{"version": "2026.11.21.45", "beta": 61, "file": "beta/syncdub_beta.pyw", "sha256": "d776193b4aca636dc1c66ba3e4a5840ff8de2db409b4f4e682f4b93fd78811ce", "notes": "TS / m2ts の録画で、映像を途中から読むときの位置のずれを直しました(映像での照合・コマの表示)。手動調整の再生位置も同じ直し方をしています"}

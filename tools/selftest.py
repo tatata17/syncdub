@@ -4,6 +4,7 @@
   python tools/selftest.py            … 全部のケース
   python tools/selftest.py 2 5        … 番号を指定したケースだけ
   python tools/selftest.py --official … syncdub.pyw (正式版) を試す。省くと beta/syncdub_beta.pyw
+  12番は、映像を時刻で読み出す関数が、どの入れもの(mkv / ts / m2ts)でも言われた時刻のコマを返すかのテスト
   11番は自動合わせではなく、時刻の基準のテスト(音声と映像の開始時刻がちがう mkv / ts / m2ts で、読みこみと合成の位置がそろうか)
 
 人工の音(場面ごとに違う雑音と和音)で英語版と日本語版の組を作り、「かんたん」の自動合わせ(音)にかけて、
@@ -171,6 +172,62 @@ TB_NUM = 11       # 時刻の基準のテストの番号(自動合わせのケ�
 TB_TOL = 0.001    # 波形の読みこみ・合成・試聴・部分読みこみの、時刻のくいちがいの許容差(秒)
 
 
+VT_NUM = 12       # 映像の読み出し位置のテストの番号
+VT_TOL = 0.034    # 許容差(秒)。1コマ(1/29.97秒)まで
+
+
+def video_time_check(mod, tmp):
+    """映像を時刻で読み出す関数(_thumbs_fps / _thumbs_box / Media.frame_png)が、どの入れものでも、言われた時刻のコマを返すかを確かめる。
+    明るい縦の帯が 120コマ(約4秒)で左から右へ動く映像を作り、返ってきた画像の帯の位置から、何コマ目かを読む。
+    見るもの: 最初から全部読む / 途中から続けて読む(最初・0.2秒後・0.8秒後のコマ) / 1コマだけ読む。"""
+    FPS, PER = 30000 / 1001, 120
+
+    def ff(*a):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, a)], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError("ffmpeg: " + r.stderr[-200:])
+
+    def vt(row):
+        img = np.asarray(row, dtype=np.float64).reshape(36, 48).mean(0)
+        w = np.clip(img - img.min(), 0, None) ** 2
+        c = np.angle((w * np.exp(1j * np.arange(48) * 2 * np.pi / 48)).sum()) % (2 * np.pi)
+        return ((c * 48 / (2 * np.pi) + 0.5) / 48 * PER - 0.5) / FPS
+
+    def d(got, at):         # 帯は約4秒で1周するので、ずれは ±2秒の範囲で見る
+        return (got - at + PER / FPS / 2) % (PER / FPS) - PER / FPS / 2
+
+    BIAS = 0.015            # 帯の位置の読み取りのかたより(どの入れものでも同じだけ出る)
+    V = ["-f", "lavfi", "-i", f"color=black:s=160x90:r=30000/1001:d=14,geq=lum='if(lt(abs(X-(mod(N\\,{PER})+0.5)*W/{PER})\\,8)\\,235\\,16)':cb=128:cr=128"]
+    A = ["-f", "lavfi", "-i", "anoisesrc=d=14:c=pink:r=48000:a=0.1"]
+    M = ["-c:v", "mpeg2video", "-g", "15", "-bf", "2", "-q:v", "2"]
+    made = [("映像が0.5秒遅れて始まる mkv", "vt1.mkv", ["-itsoffset", "0.5", *V, *A, "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-c:a", "pcm_s16le"]),
+            ("音声が0.3秒遅れて始まる ts", "vt2.ts", [*V, "-itsoffset", "0.3", *A, *M, "-c:a", "aac"]),
+            ("映像が0.25秒遅れて始まる ts", "vt3.ts", ["-itsoffset", "0.25", *V, *A, *M, "-c:a", "mp2"]),
+            ("ふつうの m2ts", "vt4.m2ts", [*V, *A, *M, "-c:a", "ac3"])]
+    ok, lines = True, []
+    for name, fn, args in made:
+        p = str(tmp / fn)
+        ff(*args, p)
+        m = mod.Media(p)
+        res = {}
+        X, _ = mod._thumbs_fps(p, 30)
+        res["全部読む"] = max(abs(d(vt(X[k]), k / 30) - BIAS) for k in (60, 200))
+        e_seq, e_box, e_one = [], [], []
+        for t in (2.3, 5.4, 9.1):
+            X, _ = mod._thumbs_fps(p, 30, t + m.voff, 1.0)
+            e_seq += [abs(d(vt(X[k]), t + k / 30) - BIAS) for k in (0, 6, 24) if k < len(X)] + ([] if abs(len(X) - 30) <= 1 else [9.0])
+            Xb, _ = mod._thumbs_box(p, 30, None, t + m.voff, 0.02)
+            e_box.append(abs(d(vt(Xb[0]), t) - BIAS) if len(Xb) else 9.0)
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "image2pipe", "-i", "-", "-vf", "scale=48:36,format=gray", "-f", "rawvideo", "-"],
+                                 input=m.frame_png(t), capture_output=True).stdout
+            e_one.append(abs(d(vt(np.frombuffer(raw[:48 * 36], np.uint8)), t) - BIAS) if len(raw) >= 48 * 36 else 9.0)
+        res["途中から続けて"], res["途中から1コマ(枠つき)"], res["1コマだけ"] = max(e_seq), max(e_box), max(e_one)
+        bad = {k: v for k, v in res.items() if v > VT_TOL}
+        ok &= not bad
+        lines.append(f"    {'OK' if not bad else 'NG'}: {name}  (映像の頭 +{m.voff:.3f}秒)  " + " / ".join(f"{k} {v * 1000:.0f}ms" for k, v in res.items()))
+    return ok, lines
+
+
 def timebase_check(mod, tmp):
     """音声と映像の開始時刻がちがう入れもの(mkv / ts / m2ts)で、本体の時刻の扱いがそろっているかを確かめる。戻り値: (ok, [行])
     中身の分かっている雑音を日本語の録画の音声にして、
@@ -335,6 +392,16 @@ def main():
             fixed += ok and known
             print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {num}. {name}  ({time.time() - t0:.1f}秒)"
                   + ("  ← 通るようになりました。KNOWN_NG から外してください" if ok and known else ""))
+            print("\n".join(lines))
+        if not want or VT_NUM in want:
+            t0 = time.time()
+            try:
+                ok, lines = video_time_check(mod, tmp)
+            except Exception as e:
+                ok, lines = False, [f"    NG: {type(e).__name__}: {e}"]
+            known = not hasattr(mod, "video_read_cmd")          # この対処が入る前の版は、ts で映像の読み出し位置がずれる
+            ng += (not ok) and not known
+            print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {VT_NUM}. 映像の読み出し位置 (mkv / ts / m2ts)  ({time.time() - t0:.1f}秒)")
             print("\n".join(lines))
         if not want or TB_NUM in want:
             t0 = time.time()
