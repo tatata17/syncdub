@@ -911,7 +911,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 62       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 63       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -1428,6 +1428,7 @@ def enable_multiselect(tree, on_delete=None):
 
 def _thumb(m, t, W=48, H=36):
     """時刻 t(映像の先頭=0)の画面を、小さな白黒画像にして返す。取れない・真っ暗なときは None。"""
+    t = t * getattr(m, "tscale", 1.0)       # 速さを読みかえた写し(speed_view)のときは、元の録画の時刻に直す
     r = subprocess.run(video_read_cmd(m.path, max(0.0, t + m.voff), None, f"scale={W}:{H},format=gray", ["-f", "rawvideo", "-"], one=True),
                        capture_output=True, **NOWIN)
     if len(r.stdout) != W * H:
@@ -5154,13 +5155,43 @@ def make_speed_proxy(path, astream, q, out):
     subprocess.run(cmd, capture_output=True, check=True, stdin=subprocess.DEVNULL, **NOWIN)
 
 
+def speed_view(m, q):
+    """速さの違う版(PAL版)を合わせるための、「時間を 1/q 倍に読みかえた」Media の写しを作る(ファイルは作らない)。
+    波形を q サンプルおきに読み直すだけ(回転数を変えるのと同じで、音の高さも一緒に変わる = make_speed_proxy の音声と同じもの)。
+    写しの時刻 t は、元の録画の t×q 秒目。映像を読む所(_thumb)は、tscale を見て元の時刻に直す。
+    音の特徴(立ち上がりなど)を作ってから伸び縮みさせるのではなく、波形の段階で読みかえる(特徴のほうを伸び縮みさせると、
+    立ち上がりの鋭さが変わって、一致度の基準がずれる)。"""
+    v = Media.__new__(Media)
+    v.__dict__.update(m.__dict__)
+    n = int((len(m.x) - 1) / q) if len(m.x) > 1 else 0
+    x = np.empty(n, np.float32)
+    step = 1 << 20
+    for k0 in range(0, n, step):            # 少しずつ(約1分ぶん)。位置の配列で、メモリを食わないように
+        pos = np.arange(k0, min(k0 + step, n), dtype=np.float64) * q
+        i0 = int(pos[0])
+        seg = m.x[i0: int(pos[-1]) + 2]
+        x[k0: k0 + len(pos)] = np.interp(pos - i0, np.arange(len(seg)), seg)
+    v.x = x
+    v.a_origin = m.a_origin / q
+    v.end = m.end / q
+    v.tscale = float(q) * getattr(m, "tscale", 1.0)
+    v.chunks = None
+    k = len(x) // PYR
+    blk = x[: k * PYR].reshape(k, PYR)
+    v.mn, v.mx = (blk.min(axis=1), blk.max(axis=1)) if k else (np.zeros(0, np.float32), np.zeros(0, np.float32))
+    return v
+
+
 def align_speed(en, jp, by_video, q, progress=lambda f, m: None, cache=None):
     """速さの違う版どうしの自動合わせ。q = 日本語の時間 ÷ 英語の時間 (英語版が PAL版なら 1.0427、日本語の録画が PAL版なら 0.959)。
-    戻り値は auto_align と同じ形。日本語の時刻は元の録画のもので、区間はすべて伸び縮み(jp_end あり)になる。"""
+    戻り値は auto_align と同じ形。日本語の時刻は元の録画のもので、区間はすべて伸び縮み(jp_end あり)になる。
+    音で合わせるときは、読みこんである波形を読みかえるだけ(speed_view)。映像も使うときだけ、作業用の動画を作る(make_speed_proxy)。"""
     import tempfile
     key = (jp.path, jp.astream, round(q, 6))
     px = (cache or {}).get(key)
-    if px is None or not os.path.exists(px.path):
+    if not by_video:
+        px = speed_view(jp, q)
+    elif px is None or not os.path.exists(px.path):
         progress(0.01, "速さをそろえた作業用の動画を作っています…(1〜数分かかります)")
         fd, tmpf = tempfile.mkstemp(prefix="syncdub_speed_", suffix=".mkv")
         os.close(fd)
@@ -5177,7 +5208,7 @@ def align_speed(en, jp, by_video, q, progress=lambda f, m: None, cache=None):
         je = sg["jp_end"] if sg.get("jp_end") is not None else sg["jp_start"] + d
         sg["jp_start"], sg["jp_end"], sg["fit"] = round(sg["jp_start"] * q, 4), round(je * q, 4), "stretch"
     info["unused_jp"] = [(a * q, b * q) for a, b in (info.get("unused_jp") or [])]
-    if cache is None:
+    if cache is None and by_video:
         Path(px.path).unlink(missing_ok=True)
     return segs, info
 

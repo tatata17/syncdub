@@ -336,7 +336,9 @@ def timebase_check(mod, tmp):
             ("映像が0.5秒遅れて始まる mkv", "tb2.mkv", ["-itsoffset", "0.5", *V, "-i", sw, *X, "-c:a", "pcm_s16le"]),
             ("音声が0.3秒遅れて始まる ts", "tb3.ts", [*V, "-itsoffset", "0.3", "-i", sw, *M, "-c:a", "aac", "-b:a", "192k"]),
             ("音声が0.25秒先に始まる ts", "tb4.ts", ["-itsoffset", "0.25", *V, "-i", sw, *M, "-c:a", "mp2", "-b:a", "192k"]),
-            ("ふつうの m2ts", "tb5.m2ts", [*V, "-i", sw, *M, "-c:a", "ac3", "-b:a", "192k"])]
+            ("ふつうの m2ts", "tb5.m2ts", [*V, "-i", sw, *M, "-c:a", "ac3", "-b:a", "192k"]),
+            ("音声が AAC の mkv", "tb6.mkv", [*V, "-i", sw, *X, "-c:a", "aac", "-b:a", "192k"]),     # 音声の頭が 0秒より前(-0.021秒)になる入れもの
+            ("音声が AAC の mp4", "tb7.mp4", [*V, "-i", sw, *X, "-c:a", "aac", "-b:a", "192k"])]
     s16 = np.interp(np.arange(24 * mod.SR) * S / mod.SR, np.arange(len(s)), s)
     J, ok, lines = 3.0, True, []
     for name, fn, args in made:
