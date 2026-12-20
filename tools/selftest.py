@@ -4,6 +4,7 @@
   python tools/selftest.py            … 全部のケース
   python tools/selftest.py 2 5        … 番号を指定したケースだけ
   python tools/selftest.py --official … syncdub.pyw (正式版) を試す。省くと beta/syncdub_beta.pyw
+  11番は自動合わせではなく、時刻の基準のテスト(音声と映像の開始時刻がちがう mkv / ts / m2ts で、読みこみと合成の位置がそろうか)
 
 人工の音(場面ごとに違う雑音と和音)で英語版と日本語版の組を作り、「かんたん」の自動合わせ(音)にかけて、
 できた区間が仕込んだ答えと合っているかを確かめる。NG が1つでもあれば、終了コードは 1
@@ -166,6 +167,91 @@ def cases():
 # いまの自動合わせでは通らないと分かっているケースの番号。NG でも終了コードには数えない(通るようになったら、ここから外す)。
 KNOWN_NG = set()
 
+TB_NUM = 11       # 時刻の基準のテストの番号(自動合わせのケースの続き)
+TB_TOL = 0.001    # 波形の読みこみ・合成・試聴・部分読みこみの、時刻のくいちがいの許容差(秒)
+
+
+def timebase_check(mod, tmp):
+    """音声と映像の開始時刻がちがう入れもの(mkv / ts / m2ts)で、本体の時刻の扱いがそろっているかを確かめる。戻り値: (ok, [行])
+    中身の分かっている雑音を日本語の録画の音声にして、
+      (1) 波形の読みこみ(Media)が、その音を「映像の頭 = 0秒」でどこに置くか
+      (2) 合成(音声だけ / 動画)・試聴・部分読みこみが、同じ位置の音を取り出すか
+    を、相関の山の位置(1/48000秒きざみ)で比べる。(1) と (2) がくいちがうと、合わせた位置と合成の位置がずれる。"""
+    import contextlib
+    import io
+    import json
+    S = 48000
+    rng = np.random.default_rng(7)
+    s = rng.standard_normal(24 * S) * 0.2
+
+    def wav(path, x):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(S)
+            w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+
+    def rd(path):
+        with wave.open(str(path)) as w:
+            return np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float64).reshape(-1, w.getnchannels())[:, 0]
+
+    def ff(*a):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, a)], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError("ffmpeg: " + r.stderr[-200:])
+
+    def find(ref, sr, y, at):
+        """y の中で、中身の at 秒目から2秒ぶんが始まる時刻"""
+        a = ref[int(at * sr):int((at + 2) * sr)]
+        n = 1 << int(np.ceil(np.log2(len(y) + len(a))))
+        c = np.fft.irfft(np.fft.rfft(y, n) * np.conj(np.fft.rfft(a, n)), n)[:max(len(y) - len(a) + 1, 1)]
+        return int(np.argmax(np.abs(c))) / sr
+
+    sw, ew = tmp / "tb_s.wav", tmp / "tb_e.wav"
+    wav(sw, s)
+    wav(ew, rng.standard_normal(20 * S) * 0.1)
+    V = ["-f", "lavfi", "-i", "color=black:s=160x90:r=30000/1001:d=24"]
+    en = tmp / "tb_en.mkv"
+    ff(*V, "-i", ew, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", "-shortest", en)
+    X = ["-c:v", "libx264", "-preset", "ultrafast"]
+    M = ["-c:v", "mpeg2video"]
+    made = [("音声が0.3秒遅れて始まる mkv", "tb1.mkv", [*V, "-itsoffset", "0.3", "-i", sw, *X, "-c:a", "pcm_s16le"]),
+            ("映像が0.5秒遅れて始まる mkv", "tb2.mkv", ["-itsoffset", "0.5", *V, "-i", sw, *X, "-c:a", "pcm_s16le"]),
+            ("音声が0.3秒遅れて始まる ts", "tb3.ts", [*V, "-itsoffset", "0.3", "-i", sw, *M, "-c:a", "aac", "-b:a", "192k"]),
+            ("音声が0.25秒先に始まる ts", "tb4.ts", ["-itsoffset", "0.25", *V, "-i", sw, *M, "-c:a", "mp2", "-b:a", "192k"]),
+            ("ふつうの m2ts", "tb5.m2ts", [*V, "-i", sw, *M, "-c:a", "ac3", "-b:a", "192k"])]
+    s16 = np.interp(np.arange(24 * mod.SR) * S / mod.SR, np.arange(len(s)), s)
+    J, ok, lines = 3.0, True, []
+    for name, fn, args in made:
+        jp = tmp / fn
+        ff(*args, jp)
+        m = mod.Media(str(jp))
+        t0 = m.a_origin + find(s16, mod.SR, np.asarray(m.x, dtype=np.float64), 5.0) - 5.0    # 中身の頭の時刻(映像の頭 = 0)
+        want = J - t0                                                                       # 映像の頭から J 秒目にある、中身の時刻
+        res = {}
+        # 出来上がりの音声は、ここでは圧縮なし(pcm)にする。本体の時刻の扱いだけを見るため
+        # (AAC で mkv に入れると、ffmpeg 6.1 で読み戻したときに 1024 サンプル = 21.3ミリ秒 遅れて出る。ffmpeg の側の性質で、本体の計算とは別の話)
+        proj = {"en_video": str(en), "jp_media": str(jp), "sample_rate": S, "channel_layout": "mono", "output": str(tmp / "tb_out.mkv"),
+                "audio_codec": "pcm_s16le", "segments": [{"en_start": 0.0, "en_end": 10.0, "jp_start": J, "fit": "pad"}]}
+        pj = tmp / "tb_p.json"
+        pj.write_text(json.dumps(proj), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            mod.main([str(pj), "--audio-only", str(tmp / "tb_o.wav")])
+            mod.main([str(pj)])
+            mod.render_preview(proj, 2.0, 8.0, str(tmp / "tb_pv.wav"))
+        res["合成(音声だけ)"] = (6.0 - find(s, S, rd(tmp / "tb_o.wav"), 6.0)) - want
+        ff("-i", tmp / "tb_out.mkv", "-map", "0:a:0", "-ac", "1", "-ar", S, "-c:a", "pcm_s16le", tmp / "tb_o2.wav")
+        res["合成(動画)"] = (6.0 - find(s, S, rd(tmp / "tb_o2.wav"), 6.0)) - want
+        res["試聴"] = (6.0 - find(s, S, rd(tmp / "tb_pv.wav"), 6.0)) - (want + 2.0)      # 試聴は、英語版の 2〜8秒目
+        mp = mod.Media(str(jp), parts=[(8.0, 12.0)])        # 部分読みこみ: 映像の頭から 8〜12秒目
+        i0, x = mp.chunks[0]
+        res["部分読みこみ"] = (mp.a_origin + i0 / mod.SR + find(s16, mod.SR, np.asarray(x, dtype=np.float64), 9.0 - t0)) - 9.0
+        bad = {k: v for k, v in res.items() if abs(v) > TB_TOL}
+        ok &= not bad
+        lines.append(f"    {'OK' if not bad else 'NG'}: {name}  (音声の頭 {m.a_origin:+.3f}秒)  "
+                     + " / ".join(f"{k} {v * 1000:+.2f}ms" for k, v in res.items()))
+    return ok, lines
+
 
 def judge(segs, truth, n_exp, margin=MARGIN):
     """できた区間を答えと比べる。戻り値 (合格か, 説明の行のリスト)。"""
@@ -249,6 +335,16 @@ def main():
             fixed += ok and known
             print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {num}. {name}  ({time.time() - t0:.1f}秒)"
                   + ("  ← 通るようになりました。KNOWN_NG から外してください" if ok and known else ""))
+            print("\n".join(lines))
+        if not want or TB_NUM in want:
+            t0 = time.time()
+            try:
+                ok, lines = timebase_check(mod, tmp)
+            except Exception as e:
+                ok, lines = False, [f"    NG: {type(e).__name__}: {e}"]
+            known = not hasattr(mod, "input_start_shift")       # この対処が入る前の版(正式版 v2026.11.21.45 まで)は、ts で合成がずれる
+            ng += (not ok) and not known
+            print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {TB_NUM}. 音声と映像の開始時刻がちがう入れもの(時刻の基準)  ({time.time() - t0:.1f}秒)")
             print("\n".join(lines))
     finally:                                # 一時ファイルは、成功・失敗にかかわらず消す
         for f in tmp.glob("*"):

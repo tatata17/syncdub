@@ -172,6 +172,38 @@ def video_start_offset(info):
     return 0.0
 
 
+_START_SHIFT = {}
+
+
+def input_start_shift(path, maps):
+    """ffmpeg が、この入力の時刻の基準(0秒)を、コンテナの開始時刻からどれだけ後ろへ動かすか(秒)。ふつうは 0。
+    TS / m2ts / VOB などでは、ffmpeg は「使うストリームの中で、いちばん早い開始時刻」を 0秒にする。そのため、日本語の録画から音声だけを
+    使うとき、音声が映像より遅れて始まる録画だと、音声の時刻がその分だけ前へ詰まる(フィルターの中の時刻が、映像を基準にした時刻とずれる)。
+    どの形式・どの版の ffmpeg で起きるかを表に持つかわりに、同じ使い方(maps = 使うストリーム)で ffmpeg に入力を開かせて、
+    「Correcting start time … by N us」の記録から読む。読めなければ 0(今までと同じ動き)。"""
+    key = (str(path), tuple(maps))
+    try:
+        key += (os.path.getmtime(path), os.path.getsize(path))
+    except OSError:
+        pass
+    if key in _START_SHIFT:
+        return _START_SHIFT[key]
+    v = 0.0
+    try:
+        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "debug", "-i", str(path)]
+        for m in maps:
+            cmd += ["-map", m]
+        r = subprocess.run(cmd + ["-t", "0", "-f", "null", "-"], capture_output=True, timeout=120,
+                           **({"creationflags": 0x08000000} if sys.platform == "win32" else {}))
+        m = re.search(rb"Correcting start time[^\n]*? by (-?\d+)", r.stderr or b"")
+        if m:
+            v = int(m.group(1)) / 1e6
+    except (OSError, subprocess.SubprocessError, ValueError):
+        v = 0.0
+    _START_SHIFT[key] = v
+    return v
+
+
 def audio_streams(info):
     return [s for s in info["streams"] if s["codec_type"] == "audio"]
 
@@ -506,9 +538,13 @@ def render_preview(proj, c0, c1, wav):
     sr, layout = 48000, "stereo"
     fade = float(proj.get("fade_ms", 3)) / 1000
     jp_a = int(proj.get("jp_audio_stream", 0))
-    jp_off, en_off = video_start_offset(jp), video_start_offset(en)
+    # 日本語の録画も英語版も、ここでは音声だけを読む。TS などで時刻の基準が動く分を引いておく(input_start_shift)
+    jp_off = video_start_offset(jp) - input_start_shift(jp_path, [f"0:a:{jp_a}"])
+    en_off = video_start_offset(en) - (input_start_shift(en_path, ["0:a:0"]) if any(x.english for x in segs) else 0.0)
     js = [x.jp_start for x in segs if not x.silent and not x.english]
     sj = max(0.0, min(js) + jp_off - 2.0) if js else 0.0        # 日本語の録画を読み始める位置
+    if input_start_shift(jp_path, [f"0:a:{jp_a}"]):             # 時刻の基準が動く録画(TS など)は、途中から読むと位置が不規則にずれる。頭から読む
+        sj = 0.0
     se = max(0.0, c0 + en_off)                                  # 英語版を読み始める位置(英語版の音声を使う区間のため)
     pre_j = ["-ss", f"{sj:.6f}"] if sj > 0 else []
     joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off - sj, sr, layout, pre=pre_j)
@@ -679,8 +715,13 @@ def _main(argv, tmp):
     layout = proj.get("channel_layout", "stereo")
     fade = float(proj.get("fade_ms", 3)) / 1000
     jp_a = int(proj.get("jp_audio_stream", 0))
-    jp_off, en_off = video_start_offset(jp), video_start_offset(en)
     single = bool(a.audio_only)
+    # 映像の頭を 0秒とした時刻 → ffmpeg の中の時刻、への足し算の量。
+    # 日本語の録画は音声だけを使う。英語版は、映像と(残すなら)音声を使う。TS などでは、使うストリームしだいで時刻の基準が動くので、その分を引く
+    en_uses_audio = bool(audio_streams(en)) and (single or proj.get("keep_en_audio", True) or any(x.english for x in segs))
+    en_maps = (["0:a:0"] if single else ["0:v:0"] + (["0:a:0"] if en_uses_audio else []))
+    jp_off = video_start_offset(jp) - input_start_shift(jp_path, [f"0:a:{jp_a}"])
+    en_off = video_start_offset(en) - (input_start_shift(en_path, en_maps) if (not single or en_uses_audio) else 0.0)
     clip = None if single else proj.get("clip")
     if clip:
         # 切り出し: 英語版の c0〜c1 だけを書き出す。英語版の入力は c0 から読むので、音声の時刻も c0=0 に詰める
@@ -714,7 +755,10 @@ def _main(argv, tmp):
                                    in_idx=0 if single else 1, lead=0.0 if single else en_off,
                                    en_idx=1 if single else 0, en_off=en_off, joins=joins)
 
-    print(f"EN映像先頭 +{en_off:.3f}s / JP映像先頭 +{jp_off:.3f}s (コンテナ開始比) / EN長さ {en_dur:.3f}s / 区間 {len(segs)}")
+    print(f"EN映像先頭 {en_off:+.3f}s / JP映像先頭 {jp_off:+.3f}s (ffmpeg の中の時刻で) / EN長さ {en_dur:.3f}s / 区間 {len(segs)}")
+    sh_j = input_start_shift(jp_path, [f"0:a:{jp_a}"])
+    if sh_j:
+        print(f"日本語の録画は、音声が映像より {sh_j:.3f}秒 遅れて始まります(TS など)。その分を合わせて切り出します")
     for i, s in enumerate(segs):
         if s.english:
             desc = "英語版の音声のまま"
@@ -797,7 +841,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 59       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 60       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -1139,9 +1183,13 @@ class Media:
                 tb = t1 + 0.1
                 if tb <= ta:
                     continue
+                # 2つ目の出力(映像と音声を、中身はそのままで捨てる)は、時刻の基準を動かさないためのもの。
+                # TS などで音声だけを使うと、ffmpeg が 0秒の位置を動かし(input_start_shift)、-ss で読み始める位置も不規則にずれる。
+                # ほかのストリームも「使っている」ことにしておくと、コンテナの開始時刻が基準のままになる(読むだけなので、時間はかからない)
                 r = subprocess.run(
-                    ["ffmpeg", "-v", "error", "-ss", f"{ta + self.voff:.4f}", "-t", f"{tb - ta:.4f}", "-i", path,
-                     "-map", f"0:a:{self.astream}", "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"],
+                    ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{ta + self.voff:.4f}", "-t", f"{tb - ta:.4f}", "-i", path,
+                     "-map", f"0:a:{self.astream}", "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1",
+                     "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "null", "-"],
                     capture_output=True, check=True, **NOWIN).stdout
                 self.chunks.append((int(round((ta - self.a_origin) * SR)), np.frombuffer(r, dtype=np.int16).astype(np.float32) / 32768))
             self.x = np.zeros(0, np.float32)
