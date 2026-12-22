@@ -4,6 +4,10 @@
   python tools/selftest.py            … 全部のケース
   python tools/selftest.py 2 5        … 番号を指定したケースだけ
   python tools/selftest.py --official … syncdub.pyw (正式版) を試す。省くと beta/syncdub_beta.pyw
+  14番は、合成を中止・失敗したときに前の動画が残り、書きかけが残らないか、1つの中止がほかの処理を止めないかのテスト
+  15番は、長い区間をわずかに伸び縮みさせたとき、終わりの方までずれないかのテスト
+  16番は、日本語の録画の左だけ・右だけを使う合成のテスト
+  17番は、PAL版の結果の記録を、いまの版で比べ直せるかのテスト
   13番は、速さの違う版(PAL版)で、合成後の自動チェックと「音で微調整」が働くかのテスト
   12番は、映像を時刻で読み出す関数が、どの入れもの(mkv / ts / m2ts)でも言われた時刻のコマを返すかのテスト
   11番は自動合わせではなく、時刻の基準のテスト(音声と映像の開始時刻がちがう mkv / ts / m2ts で、読みこみと合成の位置がそろうか)
@@ -288,6 +292,149 @@ def video_time_check(mod, tmp):
     return ok, lines
 
 
+def write_wav(path, chans, sr=48000):
+    """chans: チャンネルごとの音(-1〜1)の一覧。"""
+    x = np.stack([np.clip(c, -1, 1) for c in chans], 1)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(x.shape[1])
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((x * 32767).astype("<i2").tobytes())
+
+
+def read_out(path, sr=48000, ch=2):
+    """動画の1本目の音声を、チャンネルごとの配列にして返す。"""
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"],
+                       capture_output=True, check=True)
+    return np.frombuffer(r.stdout, np.float32).reshape(-1, ch).T.astype(np.float64)
+
+
+def run_main(mod, tmp, proj):
+    import contextlib
+    import io
+    import json
+    p = tmp / "x_project.json"
+    p.write_text(json.dumps(proj), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        mod.main([str(p)])
+
+
+def safe_output_check(mod, tmp):
+    """合成の中止と失敗で、前に作った動画が壊れず、書きかけも残らないか。中止が、ほかの処理に及ばないか。"""
+    import threading
+    d = tmp / "safe"
+    d.mkdir()
+    en, jp, out = tmp / "so_en.mkv", tmp / "so_jp.wav", d / "出来上がり.mkv"
+    rng = np.random.default_rng(14)
+    write_media(en, sound(rng, 600))
+    write_wav(jp, [rng.standard_normal(600 * 48000) * 0.1] * 2)
+    proj = {"en_video": str(en), "jp_media": str(jp), "output": str(out), "segments": [{"en_start": 0, "en_end": 600, "jp_start": 0}]}
+    res = {}
+    job, end = mod.Job(), []
+
+    def render():
+        job.use()
+        try:
+            run_main(mod, tmp, proj)
+            end.append("完了")
+        except mod.Cancelled:
+            end.append("中止")
+        except Exception as e:
+            end.append(f"{type(e).__name__}: {e}")
+    try:
+        out.write_bytes(b"before")
+        th = threading.Thread(target=render)
+        th.start()
+        t0 = time.time()
+        while th.is_alive() and len(list(d.iterdir())) < 2 and time.time() - t0 < 30:       # 書きかけができるまで待つ
+            time.sleep(0.005)
+        job.cancel()
+        th.join(30)
+        res["中止すると Cancelled になる"] = end == ["中止"]
+        res["中止しても前の動画が残る"] = out.read_bytes() == b"before"
+        res["書きかけが残らない"] = [p.name for p in d.iterdir()] == [out.name]
+        res["中止のあとも、ほかの処理は動く"] = mod.Media(str(en)).end > 599
+        try:
+            run_main(mod, tmp, dict(proj, audio_bitrate="でたらめ"))
+            res["失敗を知らせる"] = False
+        except Exception:
+            res["失敗を知らせる"] = True
+        res["失敗しても前の動画が残る"] = out.read_bytes() == b"before" and len(list(d.iterdir())) == 1
+        run_main(mod, tmp, dict(proj, segments=[{"en_start": 0, "en_end": 20, "jp_start": 0}]))
+        res["最後までできたら置きかわる"] = out.stat().st_size > 10000 and len(list(d.iterdir())) == 1
+    finally:
+        for f in d.iterdir():
+            f.unlink()
+        d.rmdir()
+    return all(res.values()), [f"    {'OK' if v else 'NG'}: {k}" for k, v in res.items()]
+
+
+def drift_check(mod, tmp):
+    """長い区間(18分)をわずかに伸び縮みさせたとき、終わり近くの音が、計算どおりの位置にあるか(±0.5ms)。"""
+    S, D, t = 48000, 1100.0, 1095.0
+    x = np.random.default_rng(15).standard_normal(1200 * S) * 0.1
+    write_wav(tmp / "dr.wav", [x])
+    ok, lines = True, []
+    for r in (1.0003107, 1.001, 0.99931):
+        segs = [mod.Seg(0, D, 5.0, 5.0 + D * r), mod.Seg(D, D + 10, 5.0 + D * r, None)]
+        f, *_ = mod.build_filter(segs, 0.0, 0, S, "mono", 0.003)
+        (tmp / "dr.txt").write_text(f, encoding="utf-8")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(tmp / "dr.wav"), "-filter_complex_script", str(tmp / "dr.txt"), "-map", "[aout]",
+                        str(tmp / "dr_o.wav")], check=True, capture_output=True)
+        with wave.open(str(tmp / "dr_o.wav")) as w:
+            w.setpos(int(t * S))
+            y = np.frombuffer(w.readframes(8192), "<i2").astype(np.float64)
+        pos = np.arange(-2000, 8192 + 2000) * r + (5 + t * r) * S
+        i0 = int(pos[0]) - 2
+        want = np.interp(pos - i0, np.arange(int(pos[-1]) + 4 - i0), x[i0:int(pos[-1]) + 4])
+        ms = (2000 - int(np.argmax(np.abs(np.correlate(want, y, "valid"))))) / S * 1000
+        ok &= abs(ms) <= 0.5
+        lines.append(f"    {'OK' if abs(ms) <= 0.5 else 'NG'}: 長さ {r} 倍の18分の所で {ms:+.2f}ms")
+    return ok, lines
+
+
+def channel_check(mod, tmp):
+    """左=音A・右=音B の録画から、左だけ・右だけを選んで合成すると、出来上がりの左右の両方が、選んだ音だけになるか。"""
+    S = 48000
+    rng = np.random.default_rng(16)
+    a, b = rng.standard_normal(20 * S) * 0.1, rng.standard_normal(20 * S) * 0.1
+    write_media(tmp / "ch_en.mkv", sound(rng, 20))
+    write_wav(tmp / "ch_jp.wav", [a, b])
+    ok, lines = True, []
+    corr = lambda u, v: abs(float(np.corrcoef(u[S:15 * S], v[S:15 * S])[0, 1]))  # noqa: E731
+    for ch, want in (("", (a, b)), ("left", (a, a)), ("right", (b, b))):
+        out = tmp / f"ch_out{ch}.mkv"
+        run_main(mod, tmp, {"en_video": str(tmp / "ch_en.mkv"), "jp_media": str(tmp / "ch_jp.wav"), "output": str(out), "jp_channel": ch,
+                            "audio_codec": "pcm_s16le", "segments": [{"en_start": 0, "en_end": 20, "jp_start": 0}]})
+        y = read_out(out)
+        c = [corr(y[k], want[k]) for k in (0, 1)]
+        good = min(c) > 0.95
+        ok &= good
+        lines.append(f"    {'OK' if good else 'NG'}: {ch or 'そのまま'}  出来上がりの左 {c[0]:.2f}・右 {c[1]:.2f} (選んだ音との一致。1 で同じ)")
+    m = mod.Media(str(tmp / "ch_jp.wav"), 0, ch="right")
+    bad = m.ch != "right" or not m.pan
+    return ok and not bad, lines
+
+
+def pal_record_check(mod, tmp):
+    """PAL版として合わせた結果の記録を、同じ版で比べ直すと「変化なし」になるか。"""
+    en_x, jp_x, _t, _n, _m, q = next(mk for num, _name, mk in cases() if num == 9)()
+    pe, pj = tmp / "pr_en.mkv", tmp / "pr_jp.mkv"
+    write_media(pe, en_x)
+    write_media(pj, jp_x)
+    en, jp = mod.Media(str(pe)), mod.Media(str(pj))
+    segs = mod.align_for_record(en, jp, "音", speed="en_pal")
+    rec = {"en": str(pe), "jp": str(pj), "jp_ast": 0, "mode": "音", "speed": "en_pal", "segs": mod.segs_to_rows(segs), "virtual": mod.measure_segs(en, jp, segs, q)}
+    v, *_ = mod.compare_record(rec)
+    return v == "変化なし", [f"    {'OK' if v == '変化なし' else 'NG'}: PAL版の記録を比べ直した結果 = {v}"]
+
+
+EXTRA = [(14, "合成の中止・失敗で、前の動画が残るか", safe_output_check, lambda m: hasattr(m, "Job")),
+         (15, "長い区間の伸び縮みが、終わりまでずれないか", drift_check, lambda m: hasattr(m, "resample_chain")),
+         (16, "日本語の録画の左だけ・右だけを使う", channel_check, lambda m: hasattr(m, "channel_pan")),
+         (17, "PAL版の記録を比べ直す", pal_record_check, lambda m: hasattr(m, "record_speed"))]     # 最後の欄: その対処が入っている版か
+
+
 def timebase_check(mod, tmp):
     """音声と映像の開始時刻がちがう入れもの(mkv / ts / m2ts)で、本体の時刻の扱いがそろっているかを確かめる。戻り値: (ok, [行])
     中身の分かっている雑音を日本語の録画の音声にして、
@@ -484,6 +631,18 @@ def main():
             known = not hasattr(mod, "input_start_shift")       # この対処が入る前の版(正式版 v2026.11.21.45 まで)は、ts で合成がずれる
             ng += (not ok) and not known
             print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {TB_NUM}. 音声と映像の開始時刻がちがう入れもの(時刻の基準)  ({time.time() - t0:.1f}秒)")
+            print("\n".join(lines))
+        for num, name, fn, has in EXTRA:
+            if want and num not in want:
+                continue
+            t0 = time.time()
+            known = not has(mod)
+            try:
+                ok, lines = (False, ["    (この版には、まだ入っていません)"]) if known else fn(mod, tmp)
+            except Exception as e:
+                ok, lines = False, [f"    NG: {type(e).__name__}: {e}"]
+            ng += (not ok) and not known
+            print(f"[{'OK' if ok else '既知のNG' if known else 'NG'}] {num}. {name}  ({time.time() - t0:.1f}秒)")
             print("\n".join(lines))
     finally:                                # 一時ファイルは、成功・失敗にかかわらず消す
         for f in tmp.glob("*"):

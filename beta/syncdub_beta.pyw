@@ -48,11 +48,38 @@ class Cancelled(BaseException):
 
 _LIVE = set()                      # 動いている ffmpeg など
 _LIVE_LOCK = threading.Lock()
-_CANCEL = threading.Event()        # 立っている間は、新しい外部プログラムを始めない
+_CANCEL = threading.Event()        # 立っている間は、新しい外部プログラムを始めない(ソフトを終わるときだけ使う)
+_TL = threading.local()            # スレッドごとの「いまの仕事」(Job)
+
+
+class Job:
+    """中止できる仕事(自動合わせ・合成・切り出し・録画から探す)1つぶん。中止は、その仕事が動かしている ffmpeg だけを止める
+    (ほかのタブで動いている仕事は止めない)。仕事をするスレッドのはじめに use() を呼ぶ。"""
+
+    def __init__(self):
+        self.ev = threading.Event()
+        self.procs = set()
+
+    def use(self):
+        _TL.job = self
+
+    def cancel(self):
+        with _LIVE_LOCK:
+            self.ev.set()
+            for p in list(self.procs):
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+    def check(self):
+        """計算だけの所(ffmpeg を動かしていない所)で、中止されていれば Cancelled を投げる。"""
+        if self.ev.is_set() or _CANCEL.is_set():
+            raise Cancelled()
 
 
 def cancel_all():
-    """動いている外部プログラム(ffmpeg)を止める。止めた処理は Cancelled を投げる。"""
+    """動いている外部プログラム(ffmpeg)を、全部止める(ソフトを終わるとき)。止めた処理は Cancelled を投げる。"""
     _CANCEL.set()
     with _LIVE_LOCK:
         for p in list(_LIVE):
@@ -69,7 +96,9 @@ class _Sub:
         return getattr(_subprocess, n)
 
     def run(self, cmd, input=None, capture_output=False, check=False, timeout=None, **kw):
-        if _CANCEL.is_set():
+        job = getattr(_TL, "job", None)
+        off = lambda: _CANCEL.is_set() or (job is not None and job.ev.is_set())  # noqa: E731
+        if off():
             raise Cancelled()
         if capture_output:
             kw["stdout"] = kw["stderr"] = _subprocess.PIPE
@@ -78,6 +107,10 @@ class _Sub:
         p = _subprocess.Popen(cmd, **kw)
         with _LIVE_LOCK:
             _LIVE.add(p)
+            if job is not None:
+                job.procs.add(p)
+            if off():          # 始めるのと同時に中止されたとき
+                p.kill()
         try:
             out, err = p.communicate(input, timeout=timeout)   # 時間切れ(TimeoutExpired)のときも、下で止めてから投げ直す
         except BaseException:
@@ -87,7 +120,9 @@ class _Sub:
         finally:
             with _LIVE_LOCK:
                 _LIVE.discard(p)
-        if _CANCEL.is_set() and p.returncode != 0:
+                if job is not None:
+                    job.procs.discard(p)
+        if off() and p.returncode != 0:
             raise Cancelled()
         if check and p.returncode:
             raise _subprocess.CalledProcessError(p.returncode, cmd, out, err)
@@ -106,6 +141,20 @@ def rm_retry(path, tries=8):
         except OSError:
             time.sleep(0.3)
     return False
+
+
+def replace_retry(src, dst, tries=10):
+    """出来上がったファイルを、本来の名前に置きかえる。ウイルス対策ソフトなどが一瞬つかんでいることがあるので、少し待って何度か試す。"""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as ex:
+            if i == tries - 1:
+                raise PermissionError(f"Permission denied: {dst} に置きかえられません(ほかのアプリで開かれていないか確かめてください)") from ex
+            time.sleep(0.5)
+
+
 import sys
 from pathlib import Path
 
@@ -278,6 +327,19 @@ def audio_streams(info):
     return [s for s in info["streams"] if s["codec_type"] == "audio"]
 
 
+JP_CH = {"": "そのまま (ふつうの録画)", "left": "左の音だけ (二か国語音声の主音声など)", "right": "右の音だけ"}
+
+
+def channel_pan(info, a_index, ch, layout="stereo"):
+    """二か国語音声のように左右で別の音が入っているとき、片方だけを使うための ffmpeg のフィルター("pan=…")。使わないときは ""。
+    2チャンネルの音声だけが対象(モノラルや 5.1ch では、何もしない)。"""
+    auds = audio_streams(info)
+    if ch not in ("left", "right") or not 0 <= a_index < len(auds) or int(auds[a_index].get("channels") or 0) != 2:
+        return ""
+    c = "c0" if ch == "left" else "c1"
+    return f"pan=mono|c0={c}" if layout == "mono" else f"pan=stereo|c0={c}|c1={c}"
+
+
 def video_fps(info):
     for s in info["streams"]:
         if s["codec_type"] == "video":
@@ -383,6 +445,19 @@ def atempo_chain(r):
     return ",".join(parts)
 
 
+def resample_chain(sr, r, dur):
+    """回転数を変えて速さを r 倍にするフィルター(音の高さも r 倍になる)。dur: 出来上がりの長さ(秒)。
+    asetrate は整数しか受け付けない(48014.91 → 48015)。そのまま使うと、長い区間の終わりで数ミリ秒ずれて(18分で最大 11ミリ秒)、
+    次の区間と波形が続かず、つなぎ目でプツッと鳴る。丸めの影響が 0.02ミリ秒を超えるときは、先にサンプリング周波数を
+    少しだけ上げて(sr〜sr+4000)、「整数 ÷ 整数」が r にいちばん近くなる組にする。"""
+    a = int(round(sr * r))
+    if abs(a / sr / r - 1) * dur <= 2e-5:
+        return f"asetrate={a},aresample={sr}"
+    b = np.arange(sr, sr + 4001)
+    k = int(np.argmin(np.abs(np.round(b * r) / b - r)))
+    return f"aresample={b[k]},asetrate={int(round(b[k] * r))},aresample={sr}"
+
+
 def _seg_src_end(x):
     return x.jp_end if x.jp_end is not None else x.jp_start + x.dur
 
@@ -422,9 +497,10 @@ def stretch_carry(segs, joins):
     return out
 
 
-def measure_stretch_joins(segs, src, a_index, jp_off, sr, layout, tmp=None, pre=()):
+def measure_stretch_joins(segs, src, a_index, jp_off, sr, layout, tmp=None, pre=(), pan=""):
     """音の高さを保つ伸び縮みの区間について、前後の区間と波形がぴったり続く切り位置を測る。戻り値 {区間の番号: (頭の位置, 終わりのずれ)}。
-    合成と同じ処理で、伸び縮みさせた音を一度だけ作ってみて、頭と終わりの波形を元の音と突き合わせる。"""
+    合成と同じ処理で、伸び縮みさせた音を一度だけ作ってみて、頭と終わりの波形を元の音と突き合わせる。
+    pan: 左右の片方だけを使うときのフィルター(channel_pan)。合成と同じものを渡す。"""
     import tempfile
     import wave
     joins = {}
@@ -449,7 +525,7 @@ def measure_stretch_joins(segs, src, a_index, jp_off, sr, layout, tmp=None, pre=
         d = tempfile.mkdtemp(prefix="syncdub_join_")
         files, lines, maps = [], [], []
         outs = "".join(f"[s{k}_{q}]" for k in range(len(todo)) for q in range(3))
-        lines.append(f"[0:a:{a_index}]{fmt},apad=pad_dur=7200,asplit={3 * len(todo)}{outs}")
+        lines.append(f"[0:a:{a_index}]{pan + ',' if pan else ''}{fmt},apad=pad_dur=7200,asplit={3 * len(todo)}{outs}")
         geo = {}
         for k, i in enumerate(todo):
             x = segs[i]
@@ -496,8 +572,9 @@ def measure_stretch_joins(segs, src, a_index, jp_off, sr, layout, tmp=None, pre=
                 pass
 
 
-def build_filter(segs, jp_off, a_index, sr, layout, fade, in_idx=0, lead=0.0, en_idx=None, en_off=0.0, joins=None):
-    """en_idx: 英語版の音声を使う区間(type=english)がある場合の、英語版ファイルの入力番号。
+def build_filter(segs, jp_off, a_index, sr, layout, fade, in_idx=0, lead=0.0, en_idx=None, en_off=0.0, joins=None, pan=""):
+    """pan: 日本語の録画の、左右の片方だけを使うときのフィルター(channel_pan)。
+    en_idx: 英語版の音声を使う区間(type=english)がある場合の、英語版ファイルの入力番号。
     joins: measure_stretch_joins の結果(音の高さを保つ伸び縮みの区間を、前後とぴったりつなぐための切り位置)。"""
     fmt = f"aformat=sample_fmts=fltp:sample_rates={sr}:channel_layouts={layout}"
     continuous = _seg_continuous
@@ -512,7 +589,7 @@ def build_filter(segs, jp_off, a_index, sr, layout, fade, in_idx=0, lead=0.0, en
             outs = "".join(f"[s{tag}{i}]" for i in range(n))
             # 音の終わりのあとに無音を足しておく。区間が録画の終わりを越えていても、切り出した結果が空にならないようにする
             # (空のままだと、あとの無音埋めが働かず、時刻のおかしい音が出て合成が失敗する)。使われない分は作られない
-            pad = fmt + ",apad=pad_dur=7200"
+            pad = (pan + "," if pan and tag == "j" else "") + fmt + ",apad=pad_dur=7200"
             lines.append(f"[{idx}:a:{ai}]{pad},asplit={n}{outs}" if n > 1 else f"[{idx}:a:{ai}]{pad}[s{tag}0]")
     warns = []
 
@@ -546,7 +623,7 @@ def build_filter(segs, jp_off, a_index, sr, layout, fade, in_idx=0, lead=0.0, en
                     if abs(r - 1) <= STRETCH_RESAMPLE_MAX or s.resample:
                         # 速さの違いがごくわずかなら、テープの回転を少し変えるのと同じ方法(サンプリング周波数の変換)で合わせる。
                         # 波形がそのままつながるので、境目で鳴らない。音の高さもその割合だけ変わるが、この範囲なら聞き分けられない
-                        stretch = f"asetrate={sr * r:.6f},aresample={sr}"
+                        stretch = resample_chain(sr, r, D)
                     else:
                         # 音の高さを保ったまま、速さだけ変える。前後の区間とは、波形がぴったり続く位置で切ってつなぐ(stretch_carry)
                         stretch = atempo_chain(r)
@@ -617,8 +694,9 @@ def render_preview(proj, c0, c1, wav):
         sj = 0.0
     se = max(0.0, c0 + en_off)                                  # 英語版を読み始める位置(英語版の音声を使う区間のため)
     pre_j = ["-ss", f"{sj:.6f}"] if sj > 0 else []
-    joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off - sj, sr, layout, pre=pre_j)
-    filt, _w = build_filter(segs, jp_off - sj, jp_a, sr, layout, fade, in_idx=0, lead=0.0, en_idx=1, en_off=c0 + en_off - se, joins=joins)
+    pan = channel_pan(jp, jp_a, proj.get("jp_channel", ""), layout)
+    joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off - sj, sr, layout, pre=pre_j, pan=pan)
+    filt, _w = build_filter(segs, jp_off - sj, jp_a, sr, layout, fade, in_idx=0, lead=0.0, en_idx=1, en_off=c0 + en_off - se, joins=joins, pan=pan)
     fd, script = tempfile.mkstemp(prefix="syncdub_", suffix=".filter.txt")
     os.close(fd)
     try:
@@ -725,7 +803,8 @@ def audio_lag(path, win=6.0, rng=3.0, sr=8000):
                 continue
             m = 1 << int(np.ceil(np.log2(len(a) + len(b))))
             c = np.fft.irfft(np.fft.rfft(b, m) * np.conj(np.fft.rfft(a, m)), m)[:len(b) - len(a) + 1]
-            nrm = np.sqrt(np.convolve(b * b, np.ones(len(a), dtype=np.float32), "valid")[:len(c)] * float((a * a).sum()) + 1e-9)
+            e2 = np.concatenate([[0.0], np.cumsum(b.astype(np.float64) ** 2)])      # 足し上げの差(たたみ込みより、ずっと速い。check_tracks と同じ)
+            nrm = np.sqrt(np.maximum(e2[len(a):] - e2[:-len(a)], 0.0)[:len(c)] * float((a.astype(np.float64) ** 2).sum()) + 1e-9)
             c = c / nrm
             i = int(np.argmax(c))
             if c[i] >= 0.2 and c[R] < 0.5 * c[i]:
@@ -785,6 +864,7 @@ def _main(argv, tmp):
     layout = proj.get("channel_layout", "stereo")
     fade = float(proj.get("fade_ms", 3)) / 1000
     jp_a = int(proj.get("jp_audio_stream", 0))
+    pan = channel_pan(jp, jp_a, proj.get("jp_channel", ""), layout)
     single = bool(a.audio_only)
     # 映像の頭を 0秒とした時刻 → ffmpeg の中の時刻、への足し算の量。
     # 日本語の録画は音声だけを使う。英語版は、映像と(残すなら)音声を使う。TS などでは、使うストリームしだいで時刻の基準が動くので、その分を引く
@@ -803,8 +883,8 @@ def _main(argv, tmp):
         if not segs or c1 - c0 <= 0.05:
             raise ValueError("切り出す範囲が空です")
         segs, pieces = drop_cut_gaps(segs, fps_c)
-        joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off, sr, layout, tmp)
-        filt, warns = build_filter(segs, jp_off, jp_a, sr, layout, fade, in_idx=1, lead=0.0, en_idx=0, en_off=0.0, joins=joins)
+        joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off, sr, layout, tmp, pan=pan)
+        filt, warns = build_filter(segs, jp_off, jp_a, sr, layout, fade, in_idx=1, lead=0.0, en_idx=0, en_off=0.0, joins=joins, pan=pan)
         vchain = None
         if len(pieces) > 1:
             # 日本語版でカットされた(英語版にだけある)部分は、映像も音も飛ばしてつなぐ
@@ -820,10 +900,10 @@ def _main(argv, tmp):
             filt = filt + ";\n" + vchain
             print(f"カット部分を飛ばして {n_} か所をつなぎます: " + ", ".join(f"{a_:.2f}-{b_:.2f}" for a_, b_ in pieces))
     else:
-        joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off, sr, layout, tmp)
+        joins = measure_stretch_joins(segs, jp_path, jp_a, jp_off, sr, layout, tmp, pan=pan)
         filt, warns = build_filter(segs, jp_off, jp_a, sr, layout, fade,
                                    in_idx=0 if single else 1, lead=0.0 if single else en_off,
-                                   en_idx=1 if single else 0, en_off=en_off, joins=joins)
+                                   en_idx=1 if single else 0, en_off=en_off, joins=joins, pan=pan)
 
     print(f"EN映像先頭 {en_off:+.3f}s / JP映像先頭 {jp_off:+.3f}s (ffmpeg の中の時刻で) / EN長さ {en_dur:.3f}s / 区間 {len(segs)}")
     sh_j = input_start_shift(jp_path, [f"0:a:{jp_a}"])
@@ -891,11 +971,18 @@ def _main(argv, tmp):
                 "-disposition:a:0", "default"]
         if keep_en:
             cmd += ["-metadata:s:a:1", "language=eng", "-disposition:a:1", "0"]
-        cmd += [out]
         if a.dry_run:
-            print("\n$", " ".join(cmd))
+            print("\n$", " ".join(cmd + [out]))
             return
-        run(cmd)
+        # いったん別の名前で書き出し、最後まで出来てから、本来の名前に置きかえる。
+        # 途中で失敗・中止しても、前に作った同じ名前の動画は壊れず、書きかけのファイルも残らない
+        part = Path(out).with_name(f"syncdub_作成中_{os.getpid():x}{threading.get_ident() & 0xffff:04x}{Path(out).suffix}")
+        try:
+            run(cmd + [str(part)], stdin=subprocess.DEVNULL)
+            replace_retry(part, out)
+        except BaseException:
+            rm_retry(part)
+            raise
         print("完了:", out)
         return
 
@@ -911,7 +998,7 @@ import numpy as np
 
 APP_VERSION = "2026.11.21.45"
 BETA_REVIEW = True   # ベータ版かどうか。True: 更新先が beta/version.json、表示に「ベータ」、「録画から探す」の確認ウインドウ。正式版では False
-BETA_BUILD = 63       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
+BETA_BUILD = 64       # ベータ版の通し番号(直すたびに上げる)。ベータ版は beta/version.json を見て、自分で更新する
 BETA_FILE = "beta/syncdub_beta.pyw"
 REPO = "tatata17/syncdub"
 APP_FILE = "syncdub.pyw"
@@ -1007,6 +1094,30 @@ def write_text_safely(path, text):
         raise
 
 
+def disk_shortage(out, en_path, dur):
+    """合成の出来上がり(英語版の映像と音声のコピー + 日本語の音声 256kbps)が、保存先の空きに入らないとき (空き, 必要) を返す(バイト)。足りる・調べられないときは None。"""
+    try:
+        need = os.path.getsize(en_path) + int(dur * 32000 * 1.05)
+        free = shutil.disk_usage(Path(out).resolve().parent).free
+    except (OSError, ValueError):
+        return None
+    return (free, need) if free < need else None
+
+
+def unique_outs(files, outd, tail="_jpdub.mkv"):
+    """日本語のファイルごとの出力の名前。別のフォルダにある同じ名前のファイルどうしが、同じ名前にならないように (2)、(3) を付ける。"""
+    used, outs = set(), []
+    for p in files:
+        stem, n = Path(p).stem, 1
+        name = stem + tail
+        while name.lower() in used:
+            n += 1
+            name = f"{stem} ({n}){tail}"
+        used.add(name.lower())
+        outs.append(Path(outd) / name)
+    return outs
+
+
 def error_log_path():
     return Path(__file__).resolve().parent / ERROR_LOG
 
@@ -1033,7 +1144,7 @@ def log_exception(where, exc_type, exc, tb):
 def install_exception_log():
     """画面の処理・作業スレッドのどちらで起きた例外も、ログに残るようにする。"""
     sys.excepthook = lambda t, e, tb: log_exception("本体", t, e, tb)
-    threading.excepthook = lambda a: log_exception(f"作業スレッド {a.thread.name if a.thread else ''}", a.exc_type, a.exc_value, a.exc_traceback)
+    threading.excepthook = lambda a: None if issubclass(a.exc_type, Cancelled) else log_exception(f"作業スレッド {a.thread.name if a.thread else ''}", a.exc_type, a.exc_value, a.exc_traceback)
 
 
 REPORT_FORM = "https://docs.google.com/forms/d/e/1FAIpQLSeDEg1vt7aIWJxcsnap5GY1SO2O8uXHnblUWv2THUctDcV7Vg/viewform"      # 不具合・要望の報告フォーム(Google フォーム。アカウント不要、作者だけが読める)
@@ -1066,7 +1177,7 @@ def diagnostic_text(extra=()):
            f"Python: {sys.version.split()[0]}  /  {platform.platform()}"]
     for tool in ("ffmpeg", "ffprobe"):
         try:
-            r = subprocess.run([tool, "-version"], capture_output=True, text=True, timeout=15)
+            r = subprocess.run([tool, "-version"], capture_output=True, text=True, timeout=15, **NOWIN)
             out.append(f"{tool}: " + ((r.stdout or r.stderr).splitlines() or ["(版が分かりません)"])[0])
         except Exception as e:  # noqa: BLE001
             out.append(f"{tool}: 動かせません ({type(e).__name__}: {e})")
@@ -1164,7 +1275,7 @@ def latest_backup(me):
 
 def tc(t):
     sign = "-" if t < 0 else ""
-    t = abs(t)
+    t = round(abs(t), 3)          # 先に丸める(59.9996秒が「00:00:60.000」にならないように)
     return f"{sign}{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{t % 60:06.3f}"
 
 
@@ -1206,6 +1317,8 @@ def lr_difference(path, astream, dur, n=6, win=20.0, sr=8000):
 
 def lr_note(media):
     """日本語の録画が二か国語音声かもしれないときの、知らせる文。そうでなければ ""。調べられないときも ""(知らせない)。"""
+    if media.ch:            # もう片方だけにしてある
+        return ""
     try:
         st = audio_streams(media.info)[media.astream]
         if int(st.get("channels") or 0) != 2:
@@ -1216,7 +1329,8 @@ def lr_note(media):
     if d is None or d < LR_DIFF_FRAC:
         return ""
     return ("⚠ 日本語の録画は、左右で音が大きく違います。二か国語音声(左=日本語・右=英語 など)かもしれません。"
-            "そのまま合成すると、出来上がりに両方の声が入ります(自動では直しません。左右を聞いて確かめてください)。")
+            "そのまま合成すると、出来上がりに両方の声が入ります。左右を聞いて確かめて、そうなら「かんたん」タブの「詳細設定」の"
+            "「日本語の録画の左右の音」で、日本語のほうだけを選んでください(自動では切り替えません)。")
 
 
 def flag_level(flag):
@@ -1231,8 +1345,9 @@ LEVEL_COLOR = ("#2e9e57", "#e3a400", "#d8434a")
 
 
 class Media:
-    def __init__(self, path, astream=0, parts=None):
-        """parts: [(開始, 終了), …] を渡すと、その区間の音声だけを読み込む(slice で使えるのはその区間の中だけ)。"""
+    def __init__(self, path, astream=0, parts=None, ch=""):
+        """ch: "left" / "right" なら、左右の片方だけを使う(二か国語音声の録画。JP_CH)。
+        parts: [(開始, 終了), …] を渡すと、その区間の音声だけを読み込む(slice で使えるのはその区間の中だけ)。"""
         self.path = path
         self.info = probe(path)
         self.cstart = fmt_start(self.info)
@@ -1242,6 +1357,9 @@ class Media:
         if not auds:
             raise RuntimeError("音声ストリームがありません")
         self.astream = min(astream, len(auds) - 1)
+        self.pan = channel_pan(self.info, self.astream, ch)                  # 再生用(左右とも同じ音にする)
+        self.ch = ch if self.pan else ""
+        af = ["-af", channel_pan(self.info, self.astream, ch, "mono")] if self.pan else []
         st = auds[self.astream].get("start_time")
         ast = float(st) if st not in (None, "N/A") else self.cstart
         self.a_origin = (ast - self.cstart) - self.voff  # 音声先頭の時刻(映像先頭=0基準)
@@ -1258,7 +1376,7 @@ class Media:
                 # ほかのストリームも「使っている」ことにしておくと、コンテナの開始時刻が基準のままになる(読むだけなので、時間はかからない)
                 r = subprocess.run(
                     ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{ta + self.voff:.4f}", "-t", f"{tb - ta:.4f}", "-i", path,
-                     "-map", f"0:a:{self.astream}", "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1", *keep_streams(path)],
+                     "-map", f"0:a:{self.astream}", "-vn", *af, "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1", *keep_streams(path)],
                     capture_output=True, check=True, **NOWIN).stdout
                 self.chunks.append((int(round((ta - self.a_origin) * SR)), np.frombuffer(r, dtype=np.int16).astype(np.float32) / 32768))
             self.x = np.zeros(0, np.float32)
@@ -1267,7 +1385,7 @@ class Media:
             self.end = fmt_duration(self.info) - self.voff
             return
         raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", path, "-map", f"0:a:{self.astream}", "-vn",
+            ["ffmpeg", "-v", "error", "-i", path, "-map", f"0:a:{self.astream}", "-vn", *af,
              "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"],
             capture_output=True, check=True, **NOWIN).stdout
         self.x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768
@@ -4468,6 +4586,7 @@ TIPS = {
     "削除": "選んだ行を削除します。(Delete キー。Ctrl を押しながら複数選べます)",
     "全部削除": "一覧の指定をすべて消します。(Ctrl+Z で戻せます)",
     "変更": "保存先のファイル名と場所を変えます。",
+    "中止": "いま動いている処理を止めます。書きかけのファイルは消します(前に作った動画は、そのまま残ります)。",
     "合成スタート": "日本語の音声を合わせて、1本の mkv に書き出します。映像は再エンコードしません。",
     "自動で合わせる": "2つの音を照合して、対応する場所を自動で探します。長い動画は数分かかります。",
     "▶ 英語版を聞く": "選んだ区間の先頭付近を、英語版の音で再生します。",
@@ -4698,7 +4817,7 @@ class Track(tk.Canvas):
     @staticmethod
     def tick_label(t, step):
         sign = "-" if t < -1e-9 else ""
-        t = abs(t)
+        t = round(abs(t), 2)
         h, m, sec = int(t // 3600), int(t % 3600 // 60), t % 60
         if step < 1:
             body = f"{m}:{sec:05.2f}" if not h else f"{h}:{m:02d}:{sec:05.2f}"
@@ -5016,7 +5135,7 @@ def audio_sync_info(path, sr=8000, rng=2.0):
 
 
 def _mmss(t):
-    t = max(float(t), 0.0)
+    t = round(max(float(t), 0.0), 1)
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
@@ -5141,7 +5260,7 @@ def detect_speed_any(en, jp, progress=lambda f, m: None):
     return k, "映像"
 
 
-def make_speed_proxy(path, astream, q, out):
+def make_speed_proxy(path, astream, q, out, pan=""):
     """速さの違う版(PAL版)を合わせるための、作業用の小さな動画を作る。
     日本語の録画を、英語版と同じ速さに直したもの(時間が 1/q 倍。音は回転数を変える方式なので、高さも一緒に変わる)。
     これを日本語の録画のかわりに自動合わせにかけ、出てきた日本語の時刻を q 倍して、元の録画の時刻に戻す。"""
@@ -5150,7 +5269,7 @@ def make_speed_proxy(path, astream, q, out):
     if has_v:
         cmd += ["-map", "0:v:0", "-vf", f"scale=320:-2,setpts=PTS/{q:.9f},fps=30000/1001",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p"]
-    cmd += ["-map", f"0:a:{astream}", "-af", f"aresample=48000,asetrate={48000 * q:.4f},aresample=16000", "-ac", "1",
+    cmd += ["-map", f"0:a:{astream}", "-af", (pan + "," if pan else "") + f"aresample=48000,asetrate={48000 * q:.4f},aresample=16000", "-ac", "1",
             "-c:a", "pcm_s16le", "-sn", "-dn", out]
     subprocess.run(cmd, capture_output=True, check=True, stdin=subprocess.DEVNULL, **NOWIN)
 
@@ -5187,7 +5306,7 @@ def align_speed(en, jp, by_video, q, progress=lambda f, m: None, cache=None):
     戻り値は auto_align と同じ形。日本語の時刻は元の録画のもので、区間はすべて伸び縮み(jp_end あり)になる。
     音で合わせるときは、読みこんである波形を読みかえるだけ(speed_view)。映像も使うときだけ、作業用の動画を作る(make_speed_proxy)。"""
     import tempfile
-    key = (jp.path, jp.astream, round(q, 6))
+    key = (jp.path, jp.astream, jp.ch, round(q, 6))
     px = (cache or {}).get(key)
     if not by_video:
         px = speed_view(jp, q)
@@ -5195,8 +5314,12 @@ def align_speed(en, jp, by_video, q, progress=lambda f, m: None, cache=None):
         progress(0.01, "速さをそろえた作業用の動画を作っています…(1〜数分かかります)")
         fd, tmpf = tempfile.mkstemp(prefix="syncdub_speed_", suffix=".mkv")
         os.close(fd)
-        make_speed_proxy(jp.path, jp.astream, q, tmpf)
-        px = Media(tmpf)
+        try:
+            make_speed_proxy(jp.path, jp.astream, q, tmpf, jp.pan)
+            px = Media(tmpf)
+        except BaseException:           # 失敗・中止したときは、作りかけを残さない
+            rm_retry(tmpf)
+            raise
         if cache is not None:
             for old in list(cache.values()):        # 前の作業用の動画は消す
                 Path(old.path).unlink(missing_ok=True)
@@ -5459,11 +5582,16 @@ def virtual_tracks(en, jp, segs, sr=None):
         s1 = (sg["jp_end"] * sr - jo) if sg.get("jp_end") is not None else s0 + (d1 - d0)
         pos = np.linspace(s0, s1, d1 - d0, endpoint=False)
         ok = (pos >= 0) & (pos < len(jp.x) - 1)
+        if not ok.any():
+            continue
         if sg.get("jp_end") is None:
             idx = np.round(pos[ok]).astype(np.int64)
             j[d0:d1][ok] = jp.x[idx]
         else:
-            j[d0:d1][ok] = np.interp(pos[ok], np.arange(len(jp.x)), jp.x)
+            p = pos[ok]               # 使う所だけを切り出して読みかえる(録画全体の位置の配列を、区間ごとに作らない)
+            k0 = int(p[0])
+            src = jp.x[k0: int(p[-1]) + 2]
+            j[d0:d1][ok] = np.interp(p - k0, np.arange(len(src)), src)
     return (j * 32768).astype(np.int16), (e * 32768).astype(np.int16)
 
 
@@ -5472,22 +5600,36 @@ def segs_to_rows(segs):
              None if s.get("jp_end") is None else round(float(s["jp_end"]), 3)] for s in segs if s.get("jp_start") is not None]
 
 
-def measure_segs(en, jp, segs):
-    """区間リストを、合成せずに測る。戻り値: {"issues": [...], "stats": {...}}"""
+def measure_segs(en, jp, segs, q=1.0):
+    """区間リストを、合成せずに測る。戻り値: {"issues": [...], "stats": {...}}
+    q: 版による速さの違い(日本語の時間 ÷ 英語の時間。PAL版のとき 1 以外)。"""
     j, e = virtual_tracks(en, jp, segs)
     cuts = sorted({round(float(v), 3) for x in segs for v in (x["en_start"], x["en_end"])})
     stats = {}
-    issues, _notes = check_tracks(j, e, SR, cuts, stats, ramps=stretch_ramps(segs))
+    issues, _notes = check_tracks(j, e, SR, cuts, stats, ramps=stretch_ramps(segs, q), alt=q if q != 1.0 else 0.0)
     return {"issues": issues if issues is not None else ["(測れませんでした)"], "stats": stats}
 
 
-def align_for_record(en, jp, mode, progress=lambda f, m: None):
-    """記録と同じ合わせ方で自動合わせをして、合成に使う区間リストまで作る(画面の「自動で合わせる」と同じ流れ)。"""
-    segs, info = (combined_align if mode == "音+映像" else auto_align)(en, jp, progress)
+def record_speed(rec):
+    """記録したときの「速さの違い」のキー("" / "en_pal" / "jp_pal")。ベータ63 までの記録には項目がないので、合わせ方の文から読む。"""
+    k = rec.get("speed")
+    if k is None:
+        k = next((k_ for k_, v in SPEED_MODES.items() if k_ and v[0] in str(rec.get("mode", ""))), "")
+    return k if k in SPEED_MODES else ""
+
+
+def align_for_record(en, jp, mode, progress=lambda f, m: None, speed=""):
+    """記録と同じ合わせ方で自動合わせをして、合成に使う区間リストまで作る(画面の「自動で合わせる」と同じ流れ)。
+    mode: 「音」/「音+映像」(うしろに速さの説明が付いていてもよい)。speed: SPEED_MODES のキー。"""
+    by_video, q = str(mode).startswith("音+映像"), SPEED_MODES[speed][1]
+    if speed:
+        segs, info = align_speed(en, jp, by_video, q, progress)
+    else:
+        segs, info = (combined_align if by_video else auto_align)(en, jp, progress)
     if not info.get("ok") or not segs:
         raise RuntimeError(info.get("msg") or "自動で合わせられませんでした")
     items = items_from_segs(segs, float(en.end))
-    built, _extra, _warns = build_from_items(items, (min(0.0, en.a_origin), en.end), (min(0.0, jp.a_origin), jp.end))
+    built, _extra, _warns = build_from_items(items, (min(0.0, en.a_origin), en.end), (min(0.0, jp.a_origin), jp.end), q)
     return [s for s in built if s.get("jp_start") is not None]
 
 
@@ -5524,10 +5666,11 @@ def compare_record(rec, progress=lambda f, m: None):
     if not (os.path.exists(rec["en"]) and os.path.exists(rec["jp"])):
         return "素材が見つからない", [f"  英語版: {rec['en']}", f"  日本語: {rec['jp']}"]
     en = Media(rec["en"])
-    jp = Media(rec["jp"], int(rec.get("jp_ast", 0)))
-    segs = align_for_record(en, jp, rec.get("mode", "音"), progress)
+    jp = Media(rec["jp"], int(rec.get("jp_ast", 0)), ch=rec.get("jp_ch", ""))
+    sp = record_speed(rec)
+    segs = align_for_record(en, jp, rec.get("mode", "音"), progress, sp)
     rows = segs_to_rows(segs)
-    now = measure_segs(en, jp, segs)
+    now = measure_segs(en, jp, segs, SPEED_MODES[sp][1])
     old = rec.get("virtual") or {"issues": [], "stats": {}}
     lines = diff_rows(rec["segs"], rows)
     so, sn = old.get("stats", {}), now["stats"]
@@ -5595,8 +5738,8 @@ def compare_fail_record(rec, progress=lambda f, m: None):
     if not (os.path.exists(rec["en"]) and os.path.exists(rec["jp"])):
         return "素材が見つからない", [f"  英語版: {rec['en']}", f"  日本語: {rec['jp']}"]
     en = Media(rec["en"])
-    jp = Media(rec["jp"], int(rec.get("jp_ast", 0)))
-    rows = segs_to_rows(align_for_record(en, jp, rec.get("mode", "音"), progress))
+    jp = Media(rec["jp"], int(rec.get("jp_ast", 0)), ch=rec.get("jp_ch", ""))
+    rows = segs_to_rows(align_for_record(en, jp, rec.get("mode", "音"), progress, record_speed(rec)))
     lines, fixed, still, unk = [], 0, 0, 0
     show = lambda v: "無音" if v is None else f"{v:.2f}"  # noqa: E731
     for p in rec["points"]:
@@ -6004,13 +6147,18 @@ class App(_TkBase):
         self.pv_job = {}
         self.pv_token = {"en": 0, "jp": 0}
         self.pv_img = {}
+        self._on = set()       # いま動いている処理("load" / "auto" / "render" / "pack")。動いている間は、重ねて始められないようにする
+        self._jobs = {}        # 中止できる処理 {"auto" / "render" / "clip" / "find": (Job, スレッド)}
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(60, self._poll)
         self._setup_dnd()
         if self.auto_upd.get():
             self.after(1500, lambda: self.check_update(False))
         for k in ("s", "a", "p", "space", "Left", "Right", "Tab", "Up", "Down", "Escape", "Home"):
             self.bind_all(f"<KeyPress-{k}>" if len(k) > 1 else f"<Key-{k}>", self._key)
+        for k in ("S", "A", "P"):      # CapsLock がオンのとき
+            self.bind_all(f"<Key-{k}>", self._key)
         # ボタンを押したあと、フォーカスが残って Space/Enter で再実行されないようにする
         self.bind_class("TButton", "<ButtonRelease-1>", lambda e: self.after(50, self._unfocus), add="+")
         for seq, fn in (("<Control-z>", self.undo), ("<Control-Z>", self.undo), ("<Control-y>", self.redo),
@@ -6035,6 +6183,7 @@ class App(_TkBase):
     def _build(self):
         self.en_var, self.jp_var = tk.StringVar(), tk.StringVar()
         self.jp_ast = tk.IntVar(value=0)
+        self.jp_ch = tk.StringVar(value=JP_CH[""])
         self._build_header()
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=4, pady=2)
@@ -6190,7 +6339,9 @@ class App(_TkBase):
         ttk.Entry(bot, textvariable=self.out_path).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Button(bot, text="変更", command=self.pick_out).pack(side="left")
         self.render_btn = ttk.Button(bot, text="合成スタート", command=self.render)
-        self.render_btn.pack(side="left", padx=6)
+        self.render_btn.pack(side="left", padx=(6, 0))
+        self.render_stop2 = ttk.Button(bot, text="中止", width=6, command=self._cancel_render, state="disabled")
+        self.render_stop2.pack(side="left", padx=6)
         lf.pack_forget()  # 一覧を最後に詰め直す = 窓が低いときは一覧のほうが縮み、保存先・合成ボタンは隠れない
         lf.pack(side="top", fill="both", expand=True, padx=6, pady=(4, 0))
         self._build_easy()
@@ -6269,13 +6420,13 @@ class App(_TkBase):
         o.pack(fill="x", padx=14, pady=(0, 8))
         ast = ttk.Frame(o)
         def _tg():
-            if ast.winfo_ismapped():
+            if ast.winfo_manager():       # winfo_ismapped は、画面に出るまで False のまま(開いた直後の判定に使えない)
                 ast.pack_forget(); tgb.config(text="詳細設定 ▶")
             else:
                 ast.pack(side="left", padx=8); tgb.config(text="詳細設定 ▼")
         tgb = ttk.Button(o, text="詳細設定 ▶", command=_tg)
         tgb.pack(side="left")
-        Tooltip(tgb, "ふだんは触らなくて大丈夫です。日本語の録画に音声が複数あるときの番号指定を開きます。")
+        Tooltip(tgb, "ふだんは触らなくて大丈夫です。日本語の録画に音声が複数あるときの番号、二か国語音声の左右の選択などを開きます。")
         ttk.Label(ast, text="日本語の録画に音声が複数あるときだけ、使う音声の番号を変えます (通常は 0):").pack(side="left")
         ttk.Spinbox(ast, from_=0, to=9, width=3, textvariable=self.jp_ast).pack(side="left", padx=6)
         self.easy_video = tk.BooleanVar(value=False)
@@ -6300,14 +6451,24 @@ class App(_TkBase):
                      "・英語版が PAL版: 日本語の音声を約4%速くします(音の高さはそのまま)\n"
                      "・日本語の録画が PAL版: 日本語の音声を約4%遅くします(速さと一緒に高さも下がり、元の高さに戻ります)\n"
                      "ふつうの版どうしなのに速さが違うと判定されてしまうときは、「同じ速さ」を選んでください。")
+        ast3 = ttk.Frame(c1)
+        ttk.Label(ast3, text="日本語の録画の左右の音:").pack(side="left")
+        cbc = ttk.Combobox(ast3, textvariable=self.jp_ch, values=list(JP_CH.values()), state="readonly", width=40)
+        cbc.pack(side="left", padx=6)
+        cbc.bind("<<ComboboxSelected>>", self._ch_changed)
+        Tooltip(cbc, "二か国語音声の録画(左=日本語・右=英語 など、左右で別の声が入っているもの)のとき、日本語のほうだけを使います。\n"
+                     "選んだほうの音で合わせて、出来上がりは左右とも同じ音になります。ふつうのステレオ・5.1ch の録画では「そのまま」にしてください。\n"
+                     "「かんたん」と「手動調整」で使います(「切り出し」「録画から探す」には効きません)。")
         _tg0 = _tg
 
         def _tg():      # 詳細設定の開け閉めで、この行も一緒に出し入れする
             _tg0()
-            if ast.winfo_ismapped():
+            if ast.winfo_manager():       # winfo_ismapped は、画面に出るまで False のまま(開いた直後の判定に使えない)
                 ast2.pack(fill="x", padx=14, pady=(0, 8), after=o)
+                ast3.pack(fill="x", padx=14, pady=(0, 8), after=ast2)
             else:
                 ast2.pack_forget()
+                ast3.pack_forget()
         tgb.config(command=_tg)
         self.en_var.trace_add("write", lambda *a: self._zone_update())
         self.jp_var.trace_add("write", lambda *a: self._zone_update())
@@ -6319,6 +6480,8 @@ class App(_TkBase):
         r2.pack(fill="x", padx=8, pady=(8, 2))
         self.auto_btn = ttk.Button(r2, text="自動で合わせる", command=self.run_auto, state="disabled")
         self.auto_btn.pack(side="left", ipadx=14, ipady=4)
+        self.auto_stop = ttk.Button(r2, text="中止", width=6, command=self._cancel_auto, state="disabled")
+        self.auto_stop.pack(side="left", padx=(8, 0), ipady=4)
         self.pbar = ttk.Progressbar(r2, mode="determinate", maximum=100)
         self.pbar.pack(side="left", fill="x", expand=True, padx=12)
         self.auto_msg = tk.Label(c2, text="ファイルを2つ選んだら、「自動で合わせる」を押してください。", justify="left", anchor="w",
@@ -6361,7 +6524,9 @@ class App(_TkBase):
         ttk.Entry(r4, textvariable=self.out_path).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(r4, text="変更", command=self.pick_out).pack(side="left")
         self.easy_render = ttk.Button(r4, text="合成スタート", command=self.render, state="disabled")
-        self.easy_render.pack(side="left", padx=10, ipadx=14, ipady=4)
+        self.easy_render.pack(side="left", padx=(10, 0), ipadx=14, ipady=4)
+        self.render_stop = ttk.Button(r4, text="中止", width=6, command=self._cancel_render, state="disabled")
+        self.render_stop.pack(side="left", padx=(8, 10), ipady=4)
         r5 = ttk.Frame(c4)
         r5.pack(fill="x", padx=8, pady=(0, 8))
         self.rbar = ttk.Progressbar(r5, mode="determinate", length=160)
@@ -6434,6 +6599,8 @@ class App(_TkBase):
         r5 = ttk.Frame(f)
         self.clip_btn = ttk.Button(r5, text="切り出しスタート", command=self.run_clip)
         self.clip_btn.pack(side="left", ipadx=14, ipady=4)
+        self.clip_stop = ttk.Button(r5, text="中止", command=self._cancel_clip, state="disabled")
+        self.clip_stop.pack(side="left", padx=(8, 0), ipady=4)
         self.clip_bar = ttk.Progressbar(r5, mode="determinate", maximum=100)
         self.clip_bar.pack(side="left", fill="x", expand=True, padx=12)
         self.clip_msg = tk.Label(f, text="", anchor="w", justify="left", fg="#333", wraplength=1050)
@@ -6608,8 +6775,8 @@ class App(_TkBase):
 
     def _cm_save(self):
         try:
-            self.CM_FILE.write_text(json.dumps({p: {"mt": e["mt"], "cms": e["cms"], "off": sorted(e["off"])}
-                                                for p, e in self.cm_map.items()}, ensure_ascii=False), encoding="utf-8")
+            write_text_safely(self.CM_FILE, json.dumps({p: {"mt": e["mt"], "cms": e["cms"], "off": sorted(e["off"])}
+                                                        for p, e in self.cm_map.items()}, ensure_ascii=False))
         except OSError:
             pass
 
@@ -6682,7 +6849,7 @@ class App(_TkBase):
         self._find_stop_ev.set()
         self.find_stop.state(["disabled"])
         self.find_msg.config(text="中止しています…(ffmpegを止めて、書きかけのファイルを消しています)", fg="#8a5a00")
-        threading.Thread(target=cancel_all, daemon=True).start()
+        self._job_cancel("find")
 
     def _cm_fill(self):
         sel0, foc0, y0 = self.cm_tree.selection(), self.cm_tree.focus(), self.cm_tree.yview()[0]   # 作り直しても、選択・位置・スクロールを保つ
@@ -6943,14 +7110,13 @@ class App(_TkBase):
         except (tk.TclError, ValueError):
             crf = 18
         codec = "h264" if self.find_codec.get().startswith("H.264") else "auto"
-        ast = self.jp_ast.get()
+        ast = self._ast_want()
         vscan = bool(self.find_vscan.get())
         group = bool(self.find_group.get())
         extras = en_all[1:]   # 2本目以降の英語版
         cms_by = {x: self._cms_of(x) for x in en_all}   # 「CMを切り分ける」で出した一覧
         off_by = {x: self._cm_off(x) for x in en_all}   # チェックを外した(探さない)CM
         self.find_btn.state(["disabled"])
-        _CANCEL.clear()
         self._find_stop_ev.clear()
         self.find_stop.state(["!disabled"])
         self.find_open.pack_forget()
@@ -7023,14 +7189,14 @@ class App(_TkBase):
                 except Exception as ex:  # noqa: BLE001
                     if ei_ == 0:
                         self.q.put(lambda ex=ex: (self.find_msg.config(text=f"⚠ 英語版を読み込めませんでした: {ex}", fg="#b33"),
-                                                  self.find_btn.state(["!disabled"])))
+                                                  self.find_btn.state(["!disabled"]), self.find_stop.state(["disabled"])))
                         return
                     skipped_en.append(Path(p_).name)
             stop = self._find_stop_ev
 
             def save_rec(cx):
                 try:
-                    cx["rec_p"].write_text(json.dumps(cx["rec"], ensure_ascii=False), encoding="utf-8")
+                    write_text_safely(cx["rec_p"], json.dumps(cx["rec"], ensure_ascii=False))
                 except OSError:
                     pass
 
@@ -7039,7 +7205,7 @@ class App(_TkBase):
             rejected = []
             res = {"ok": 0, "warn": 0, "ng": 0, "skip": 0}
             stopped = False
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, initializer=_TL.job.use)      # 先読みの ffmpeg も、「中止」で一緒に止まるように
             pre = {}
             prev = {}
             thc = {}   # 映像の下調べ(1秒1コマ)の結果。英語版が何本あっても、録画ごとに1回だけ
@@ -7350,7 +7516,6 @@ class App(_TkBase):
             pool.shutdown(wait=False, cancel_futures=True)
 
             def fin():
-                _CANCEL.clear()
                 self.find_btn.state(["!disabled"])
                 self.find_stop.state(["disabled"])
                 bits = [f"書き出し {res['ok'] + res['warn']} 本"]
@@ -7390,13 +7555,16 @@ class App(_TkBase):
                 work_()
             except Cancelled:   # 準備(英語版の読み込みなど)の途中で止めたとき
                 def stopped_():
-                    _CANCEL.clear()
                     self.find_btn.state(["!disabled"])
                     self.find_stop.state(["disabled"])
                     self.find_msg.config(text="中止しました (次回は続きから)", fg="#8a5a00")
                 self.q.put(stopped_)
+            except Exception as ex:  # noqa: BLE001  保存先を作れない、など。画面を「探しています」のままにしない
+                log_exception("録画から探す", type(ex), ex, ex.__traceback__)
+                self.q.put(lambda ex=ex: (self.find_btn.state(["!disabled"]), self.find_stop.state(["disabled"]),
+                                          self.find_msg.config(text=f"⚠ エラーで止まりました: {ex}", fg="#b33")))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._job_start("find", work)
 
     def _tab_changed(self, _e=None):
         """切り出しタブを開いたとき、「かんたん」タブで選んだ日本語ファイルが一覧になければ入れる(ファイル指定をタブ間で共通に)。"""
@@ -7472,7 +7640,12 @@ class App(_TkBase):
             return
         outd = Path(self.clip_out.get().strip() or Path(en_p).parent)
         self.clip_out.set(str(outd))
-        outs = [outd / (Path(p).stem + "_jpdub.mkv") for p in files]
+        try:
+            outd.mkdir(parents=True, exist_ok=True)
+        except OSError as ex:
+            messagebox.showwarning("保存先を使えません", f"保存先のフォルダを作れませんでした。\n{outd}\n\n{ex}")
+            return
+        outs = unique_outs(files, outd)
         over = False
         if any(o.exists() for o in outs):
             over = messagebox.askyesno("上書き確認", "同じ名前のファイルが既にあります。上書きしますか?\n(「いいえ」だと、その分は飛ばします)")
@@ -7482,8 +7655,9 @@ class App(_TkBase):
             crf = 18
         crf = max(0, min(51, crf))
         codec = "h264" if self.clip_codec.get().startswith("H.264") else "auto"
-        ast = self.jp_ast.get()
+        ast = self._ast_want()
         self.clip_btn.state(["disabled"])
+        self.clip_stop.state(["!disabled"])
         self.clip_open.pack_forget()
         self.clip_msg.config(text="英語版を読み込んでいます…", fg="#333")
         self.clip_bar.config(value=0)
@@ -7494,17 +7668,25 @@ class App(_TkBase):
                 en = Media(en_p, 0)
             except Exception as ex:  # noqa: BLE001
                 self.q.put(lambda ex=ex: (self.clip_msg.config(text=f"⚠ 英語版を読み込めませんでした: {ex}", fg="#b33"),
-                                    self.clip_btn.state(["!disabled"])))
+                                    self.clip_btn.state(["!disabled"]), self.clip_stop.state(["disabled"])))
                 return
-            done = 0
+            except Cancelled:
+                self.q.put(lambda: (self.clip_msg.config(text="中止しました", fg="#8a5a00"),
+                                    self.clip_btn.state(["!disabled"]), self.clip_stop.state(["disabled"])))
+                return
+            job, stopped = _TL.job, False
             res = {"ok": 0, "warn": 0, "ng": 0, "skip": 0}
             for i, (jp_p, out) in enumerate(zip(files, outs)):
                 def st(text, tag="", i=i):
                     self.q.put(lambda: self._clip_set(i, text, tag))
 
                 def prog(fr, msg, i=i):
+                    job.check()
                     self.q.put(lambda: (self.clip_bar.config(value=(i + fr * 0.5) / n * 100),
                                         self.clip_msg.config(text=f"({i + 1}/{n}) {Path(jp_p).name}: {msg}", fg="#333")))
+                if job.ev.is_set():
+                    stopped = True
+                    break
                 if out.exists() and not over:
                     st("飛ばしました (同じ名前のファイルがあります)", "warn")
                     res["skip"] += 1
@@ -7558,11 +7740,15 @@ class App(_TkBase):
                 except Exception as ex:  # noqa: BLE001
                     st(f"× エラー: {ex}", "ng")
                     res["ng"] += 1
-                done += 1
+                except Cancelled:
+                    st("中止しました (書きかけのファイルは消しました)", "warn")
+                    stopped = True
+                    break
                 self.q.put(lambda i=i: self.clip_bar.config(value=(i + 1) / n * 100))
 
             def fin():
                 self.clip_btn.state(["!disabled"])
+                self.clip_stop.state(["disabled"])
                 bits = [f"完了 {res['ok'] + res['warn']} 本"]
                 if res["warn"]:
                     bits.append(f"うち要確認 {res['warn']} 本(聞いて確かめてください)")
@@ -7570,17 +7756,22 @@ class App(_TkBase):
                     bits.append(f"失敗 {res['ng']} 本")
                 if res["skip"]:
                     bits.append(f"飛ばした {res['skip']} 本")
-                self.clip_msg.config(text="✔ " + "、".join(bits), fg="#1f6f43" if not (res["ng"] or res["warn"]) else "#8a5a00")
+                self.clip_msg.config(text=("中止しました。" if stopped else "✔ ") + "、".join(bits), fg="#1f6f43" if not (res["ng"] or res["warn"] or stopped) else "#8a5a00")
                 if res["ok"] + res["warn"]:
                     self.clip_open.pack(side="left", padx=8)
-                self.say("切り出し完了")
+                self.say("切り出しを中止しました" if stopped else "切り出し完了")
             self.q.put(fin)
-        threading.Thread(target=work, daemon=True).start()
+        self._job_start("clip", work)
+
+    def _cancel_clip(self):
+        if self._job_cancel("clip"):
+            self.clip_stop.state(["disabled"])
+            self.clip_msg.config(text="中止しています…", fg="#8a5a00")
 
     @staticmethod
     def short(t):
         sign = "-" if t < 0 else ""
-        t = abs(t)
+        t = round(abs(t), 1)
         h, m, sec = int(t // 3600), int(t % 3600 // 60), t % 60
         return f"{sign}{h}:{m:02d}:{sec:04.1f}" if h else f"{sign}{m}:{sec:04.1f}"
 
@@ -7611,12 +7802,63 @@ class App(_TkBase):
         elif self.nb.select() not in (str(self.findt), str(self.clipt)):   # 「録画から探す」「切り出し」では、この案内は無関係
             self.say("もう一方のファイルも選んでください")
 
-    def _busy(self, flag):
-        st = ["disabled"] if flag else ["!disabled"]
-        self.render_btn.state(st)
-        has = bool(all(self.media.values()))
-        self.auto_btn.state(["disabled"] if (flag or not has) else ["!disabled"])
-        self.easy_render.state(["disabled"] if (flag or not self.segs) else ["!disabled"])
+    def _busy(self, flag, what):
+        """処理 what("load" / "auto" / "render" / "pack")の始まり・終わり。どれかが動いている間は、合成と自動合わせのボタンを押せなくする。"""
+        (self._on.add if flag else self._on.discard)(what)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        on = bool(self._on)
+        self.render_btn.state(["disabled"] if on else ["!disabled"])
+        self.auto_btn.state(["disabled"] if (on or not all(self.media.values())) else ["!disabled"])
+        self.easy_render.state(["disabled"] if (on or not self.segs) else ["!disabled"])
+        self.auto_stop.state(["!disabled"] if "auto" in self._on else ["disabled"])
+        for b in (self.render_stop, self.render_stop2):
+            b.state(["!disabled"] if "render" in self._on else ["disabled"])
+
+    def _drop_auto(self):
+        """動いている自動合わせを取りやめて、速さの判定などを前の結果のものに戻す(中止したとき・別のファイルを読み込むとき)。"""
+        if "auto" not in self._on:
+            return
+        self._job_cancel("auto")
+        self._auto_id += 1
+        self._speed_resolved, self._align_mode = self._auto_prev
+        self._busy(False, "auto")
+
+    def _cancel_auto(self):
+        if self._job_cancel("auto"):
+            self.auto_stop.state(["disabled"])
+            self.auto_msg.config(text="中止しています…", fg="#8a5a00")
+
+    def _cancel_render(self):
+        if self._job_cancel("render"):
+            for b in (self.render_stop, self.render_stop2):
+                b.state(["disabled"])
+            self.easy_done.config(text="中止しています…", fg="#8a5a00")
+
+    # 日本語の録画の、使う音声の番号と、左右の選択
+    def _ast_want(self):
+        try:
+            return max(0, int(self.jp_ast.get()))
+        except (tk.TclError, ValueError):       # 欄が空・数字でない
+            return 0
+
+    def _ch_want(self):
+        return next((k for k, v in JP_CH.items() if v == self.jp_ch.get()), "")
+
+    def _ch_changed(self, _e=None):
+        """左右の選択を変えたとき: 読み込みずみなら、音声だけ入れ替わるように読み直す(時刻は変わらないので、指定の一覧は残す)。"""
+        m = self.media
+        if not all(m.values()) or not self._stale_media():
+            return
+        self._drop_auto()
+        jp = m["jp"]
+        same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))  # noqa: E731
+        if (same(m["en"].path, self.en_var.get().strip()) and same(jp.path, self.jp_var.get().strip())
+                and min(self._ast_want(), len(audio_streams(jp.info)) - 1) == jp.astream):
+            self._proj_items = (json.loads(json.dumps(self.items)), self.en_var.get(), self.jp_var.get(), self._speed_resolved, self.auto_flags)
+        self._auto_after_load = False
+        self.load_media()
 
     # ---------- 自動で合わせる ----------
     def run_auto(self):
@@ -7627,7 +7869,9 @@ class App(_TkBase):
             self.load_media()
             return
         en, jp = self.media["en"], self.media["jp"]
-        self._busy(True)
+        self._auto_prev = (self._speed_resolved, getattr(self, "_align_mode", "音"))      # 中止したとき、前の結果と一緒に戻す
+        self._auto_id = tok = getattr(self, "_auto_id", 0) + 1       # 途中で別のファイルが読み込まれたら、番号が変わる(_drop_auto)
+        self._busy(True, "auto")
         self.pbar.config(value=0)
         by_video = bool(self.easy_video.get())
         self._align_mode = "音+映像" if by_video else "音"
@@ -7639,10 +7883,23 @@ class App(_TkBase):
                                    else "音を照合して、対応する場所を探しています…(長い動画は数分かかります)"), fg="#333")
         self.easy_done.config(text="")
 
+        mine = lambda: tok == self._auto_id  # noqa: E731
+
         def prog(fr, msg):
-            self.q.put(lambda: (self.pbar.config(value=fr * 100), self.auto_msg.config(text=msg)))
+            job.check()            # 「中止」が押されていたら、ここで抜ける
+            self.q.put(lambda: (self.pbar.config(value=fr * 100), self.auto_msg.config(text=msg)) if mine() and not job.ev.is_set() else None)
+
+        def cancelled():
+            if not mine():
+                return
+            self._drop_auto()
+            self.pbar.config(value=0)
+            self.auto_msg.config(text="自動合わせを中止しました。" + ("前の結果は、そのまま残っています。" if self.segs else ""), fg="#8a5a00")
+            self.say("自動合わせを中止しました")
 
         def work():
+            nonlocal job
+            job = _TL.job
             try:
                 mode = mode0
                 if auto_speed:
@@ -7652,6 +7909,8 @@ class App(_TkBase):
                     self._speed_by = by
 
                 def note(mode=mode):
+                    if not mine():
+                        return
                     self._speed_resolved = mode if auto_speed else ""
                     self._align_mode = base_mode + (f" / {SPEED_MODES[mode][0]}" + ("(自動で判定)" if auto_speed else "") if mode else "")
                 self.q.put(note)
@@ -7661,8 +7920,13 @@ class App(_TkBase):
                     segs, info = (combined_align if by_video else auto_align)(en, jp, prog)
             except Exception as ex:  # noqa: BLE001
                 segs, info = [], {"ok": False, "unused_jp": [], "msg": f"解析中にエラーが起きました: {ex}"}
-            self.q.put(lambda: self._auto_done(segs, info))
-        threading.Thread(target=work, daemon=True).start()
+            except Cancelled:
+                self.q.put(cancelled)
+                return
+            # 合わせている間に別のファイルが読み込まれていたら、この結果は使わない(別の動画の区間が入ってしまうため)
+            self.q.put(lambda: self._auto_done(segs, info) if mine() else None)
+        job = None
+        self._job_start("auto", work)
 
     def _speed_hint(self):
         """読み込んだ2本のコマ数から、片方だけ PAL版(25コマ)らしいときに知らせる。"""
@@ -7692,7 +7956,7 @@ class App(_TkBase):
                 self.reset_history()
             self.pbar.config(value=0)
             self.auto_msg.config(text="⚠ " + info["msg"], fg="#b33")
-            self._busy(False)
+            self._busy(False, "auto")
             return
         try:
             en_len = float(self.media["en"].end)
@@ -7723,7 +7987,7 @@ class App(_TkBase):
         lines.append(f"・「要確認」が {warn} 件あります。下の表で聞き比べて確かめてください。" if warn
                      else "・すべて高い一致度でした。念のため下の表で聞き比べてから、合成してください。")
         self.auto_msg.config(text="\n".join(lines), fg="#1f6f43" if not warn else "#8a5a00")
-        self._busy(False)
+        self._busy(False, "auto")
         self.say("自動で合わせました")
 
     def refresh_easy(self):
@@ -7740,7 +8004,7 @@ class App(_TkBase):
             self.etree.insert("", "end", iid=str(i), tags=("warn",) if flag else (), values=(
                 seg_letter(i), f"{self.short(s['en_start'])} 〜 {self.short(s['en_end'])}",
                 f"{self.short(s['jp_start'])} 〜 {self.short(je)}", cf, st))
-        self.easy_render.state(["disabled"] if (not self.segs) else ["!disabled"])
+        self._sync_buttons()
 
     def _seg_level(self, s):
         """いまの区間 s に重なる、自動合わせの結果をまとめる。戻り値: (理由, 段階 0〜2, 一致度の数字 or None)。
@@ -7767,7 +8031,8 @@ class App(_TkBase):
         self.play(k)
 
     # ---- 書き出した動画の自動チェックと、貼り付け用の報告文
-    def _beta_report(self, out, issues, notes, log=""):
+    def _beta_report(self, c, issues, notes, log=""):
+        """c: 合成したときの控え(_snapshot)。"""
         def med(path):
             try:
                 inf = probe(path)
@@ -7783,11 +8048,11 @@ class App(_TkBase):
             except Exception as ex:  # noqa: BLE001
                 return f"{Path(path).name} (情報を読めず: {ex})"
         L = [f"syncdub 自動チェック報告  {ver_label()}  {datetime.now():%Y-%m-%d %H:%M}",
-             f"合わせ方: かんたん / {getattr(self, '_align_mode', '?')}" + (" (自動合わせのあと、手で直しています)" if self.auto_flags is None and self.items else ""),
-             "英語版: " + med(self.en_var.get()),
-             "日本語: " + med(self.jp_var.get()) + f" / 使った音声 {self.jp_ast.get()}番",
-             "出力: " + med(out), ""]
-        if getattr(self.media.get("jp"), "lr_note", ""):
+             f"合わせ方: かんたん / {c['mode']}" + (" (自動合わせのあと、手で直しています)" if c["hand"] else ""),
+             "英語版: " + med(c["en"]),
+             "日本語: " + med(c["jp"]) + f" / 使った音声 {c['ast']}番" + (f" ({JP_CH[c['ch']]})" if c["ch"] else ""),
+             "出力: " + med(c["out"]), ""]
+        if getattr(c["media"].get("jp"), "lr_note", ""):
             L[-1:] = ["※ 日本語の録画は、左右で音が大きく違います(二か国語音声かもしれません)", ""]
         if issues is None:
             L.append("■ 自動チェックはできませんでした")
@@ -7798,24 +8063,26 @@ class App(_TkBase):
             L.append("■ おかしそうな所は見つかりませんでした")
         L += ["  (" + x + ")" for x in notes]
         L += ["", "■ 自動合わせの結果 (英語版の時間 → 日本語録画の時間 / 状態)"]
-        for x in getattr(self, "_align_segs", []):
+        for x in c["align_segs"]:
             je = x["jp_end"] if x.get("jp_end") is not None else x["jp_start"] + (x["en_end"] - x["en_start"])
             L.append(f"  {x['en_start']:.2f}〜{x['en_end']:.2f} → {x['jp_start']:.2f}〜{je:.2f}"
                      + (" 伸縮" if x.get("jp_end") is not None else "") + (" 頭詰め" if x.get("trim_s") else "")
                      + (" 末尾詰め" if x.get("trim_e") else "")
                      + (f" / 一致度 {x['conf']:.0f}" if x.get("note") == "自動" and x.get("conf") else "")
                      + (f" / {x['flag']}" if x.get("flag") else ""))
-        if getattr(self, "_align_unused", None):
-            L.append("  使わなかった日本語: " + ", ".join(f"{a:.1f}〜{b:.1f}" for a, b in self._align_unused))
+        if c["unused"]:
+            L.append("  使わなかった日本語: " + ", ".join(f"{a:.1f}〜{b:.1f}" for a, b in c["unused"]))
         L += ["", "■ 合成に使った区間 (英語版 → 日本語録画)"]
-        for x in self.segs:
+        for x in c["segs"]:
             je = x.get("jp_end")
             L.append(f"  {x['en_start']:.2f}〜{x['en_end']:.2f} → {x['jp_start']:.2f}" + (f"〜{je:.2f}" if je is not None else ""))
         if log:
             L += ["", "■ 合成のログ(末尾)", log[-700:].strip()]
         return "\n".join(L)
 
-    def _beta_check(self, out, log=""):
+    def _beta_check(self, snap, log=""):
+        out = snap["out"]
+        self._check_id = cid = getattr(self, "_check_id", 0) + 1       # 続けて合成したとき、前のチェックの結果が、あとの結果を上書きしないように
         name = Path(out).name
         self.say("書き出した動画を自動チェックしています…")
         # かかる時間は、動画の大きさ(読み込む量)でほぼ決まる。前回までにかかった実績(1GBあたりの秒数)から目安を出す。
@@ -7834,7 +8101,7 @@ class App(_TkBase):
             return f"{v // 60}分{v % 60:02d}秒" if v >= 60 else f"{v}秒"
 
         def tick():
-            if not state["on"]:
+            if not state["on"] or cid != self._check_id or "render" in self._on:
                 return
             el = time.time() - t0
             if est is None:
@@ -7853,29 +8120,35 @@ class App(_TkBase):
             self.rbar.config(mode="indeterminate")
             self.rbar.start(12)
         tick()
-        cuts = sorted({round(float(v), 3) for x in self.segs for v in (x["en_start"], x["en_end"])})
+        cuts = sorted({round(float(v), 3) for x in snap["segs"] for v in (x["en_start"], x["en_end"])})
 
-        segs_now = [dict(x) for x in self.segs]
-        ramps = stretch_ramps(segs_now, SPEED_MODES[self.speed_key()][1])
-        alt_check = SPEED_MODES[self.speed_key()][1] if self.speed_key() else 0.0     # 速さの違う版(PAL版): 波形で測れなければ、音の立ち上がりで測る
-        med = dict(self.media)
+        segs_now, q = snap["segs"], SPEED_MODES[snap["speed"]][1]
+        ramps = stretch_ramps(segs_now, q)
+        alt_check = q if snap["speed"] else 0.0     # 速さの違う版(PAL版): 波形で測れなければ、音の立ち上がりで測る
+        med = snap["media"]
         self._beta_virtual = None
 
         def work():
             try:
                 issues, notes = output_check(out, cuts=cuts, ramps=ramps, alt=alt_check)
+            except Cancelled:
+                return
             except Exception as ex:  # noqa: BLE001
                 issues, notes = None, [f"チェック中にエラー: {ex}"]
             try:      # 記録用: 合成せずに測った数字も取っておく(回帰チェックは、この数字と比べる)
-                virt = measure_segs(med["en"], med["jp"], segs_now) if all(med.values()) else None
+                virt = measure_segs(med["en"], med["jp"], segs_now, q) if all(med.values()) else None
             except Exception:  # noqa: BLE001
                 virt = None
+            except Cancelled:       # 次の合成が始まった・ソフトを終わる
+                return
             self.q.put(lambda: done(issues, notes, virt))
 
         def done(issues, notes, virt=None):
-            self._beta_virtual = virt
-            self._beta_last = {"out": out, "issues": issues, "notes": notes, "segs": segs_now}
             state["on"] = False
+            if cid != self._check_id or "render" in self._on:      # もう次の合成が始まっている
+                return
+            self._beta_virtual = virt
+            self._beta_last = {"out": out, "issues": issues, "notes": notes, "segs": segs_now, "snap": snap}
             if gb and issues is not None:      # 今回かかった時間を覚えておく(前回までの実績と半分ずつ混ぜる)
                 new = (time.time() - t0) / gb
                 self._save_settings(check_sec_per_gb=round(new if not rate else 0.5 * rate + 0.5 * new, 1))
@@ -7884,7 +8157,7 @@ class App(_TkBase):
             res = ("自動チェックはできませんでした" if issues is None
                    else f"自動チェック: おかしそうな所 {len(issues)} 件" if issues else "自動チェック: 問題は見つかりませんでした")
             self.easy_done.config(text=f"✔ 完成しました: {name}　／　{res}", fg="#b36b00" if issues else "#1f6f43")
-            rep = self._beta_report(out, issues, notes, log)
+            rep = self._beta_report(snap, issues, notes, log)
             self._beta_rep = rep
             if not self.beta_btn.winfo_ismapped():
                 self.beta_btn.pack(side="left", padx=4)
@@ -7896,7 +8169,7 @@ class App(_TkBase):
                                      "その場所を見て・聞いて確かめてください。下の文面は、不具合を報告するときにそのまま使えます(「コピー」)。")
             else:
                 self.say("合成完了 (自動チェック: 問題は見つかりませんでした)" if issues is not None else "合成完了 (自動チェックはできませんでした)")
-        threading.Thread(target=work, daemon=True).start()
+        self._job_start("check", work)
 
     def _beta_show(self, rep=None, head="書き出した動画の自動チェックの結果です。不具合を報告するときは、「コピー」でこの文面をそのまま使えます。"):
         rep = rep or getattr(self, "_beta_rep", "")
@@ -7934,18 +8207,19 @@ class App(_TkBase):
         memo = simpledialog.askstring("成功として記録", "成功と判断した理由のメモ (例: 通して聞いた。OPと暗転の所も問題なし)", parent=self)
         if memo is None:
             return
-        jp_p = Path(self.jp_var.get())
-        mode = getattr(self, "_align_mode", "音")
-        rec = {"name": jp_p.stem, "en": str(Path(self.en_var.get()).resolve()), "jp": str(jp_p.resolve()),
-               "jp_ast": int(self.jp_ast.get()), "mode": mode, "hand_edited": bool(self.auto_flags is None and self.items),
+        c = last["snap"]           # いま画面にあるものではなく、合成したときのもの
+        jp_p = Path(c["jp"])
+        mode = c["mode"] if c["mode"] != "?" else "音"
+        rec = {"name": jp_p.stem, "en": str(Path(c["en"]).resolve()), "jp": str(jp_p.resolve()),
+               "jp_ast": c["ast"], "jp_ch": c["ch"], "speed": c["speed"], "mode": mode, "hand_edited": c["hand"],
                "version": APP_VERSION, "beta": BETA_BUILD if BETA_REVIEW else 0, "date": f"{datetime.now():%Y-%m-%d %H:%M}", "memo": memo.strip(),
-               "segs": segs_to_rows(last["segs"]), "unused": [[round(a, 2), round(b, 2)] for a, b in getattr(self, "_align_unused", [])],
+               "segs": segs_to_rows(last["segs"]), "unused": [[round(a, 2), round(b, 2)] for a, b in c["unused"]],
                "output_check": {"issues": last["issues"], "notes": last["notes"]}, "virtual": virt}
         d = Path(__file__).resolve().parent / RECORD_DIR
         try:
             d.mkdir(exist_ok=True)
             f = d / (re.sub(r'[\\/:*?"<>|]', "_", jp_p.stem) + (".json" if mode == "音" else "_映像.json"))
-            f.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+            write_text_safely(f, json.dumps(rec, ensure_ascii=False, indent=1))
         except OSError as ex:
             messagebox.showerror("記録できません", str(ex))
             return
@@ -8047,7 +8321,7 @@ class App(_TkBase):
              "  合い具合: " + ("(手で直したあと)" if lv is None else LEVEL_NAME[lv] + (f" ({conf:.0f})" if conf is not None else "") + (f" / {flag}" if flag else "")),
              f"  メモ: {memo or '(なし)'}", "",
              f"英語版: {Path(en.path).name} / 長さ {_mmss(en.end)} / {en.fps:.3f}fps",
-             f"日本語: {Path(jp.path).name} / 長さ {_mmss(jp.end)} / {jp.fps:.3f}fps / 使った音声 {jp.astream}番",
+             f"日本語: {Path(jp.path).name} / 長さ {_mmss(jp.end)} / {jp.fps:.3f}fps / 使った音声 {jp.astream}番" + (f" ({JP_CH[jp.ch]})" if jp.ch else ""),
              f"合わせ方: {getattr(self, '_align_mode', '?')}" + (" (自動合わせのあと、手で直しています)" if self.auto_flags is None and self.items else "")]
         if getattr(jp, "lr_note", ""):
             T.append("※ 日本語の録画は、左右で音が大きく違います(二か国語音声かもしれません)")
@@ -8066,7 +8340,7 @@ class App(_TkBase):
         if last:
             T += ["", f"■ 直近の自動チェック ({Path(str(last.get('out', ''))).name})"] + ["  " + str(x) for x in list(last.get("issues") or []) + list(last.get("notes") or [])]
         text = "\n".join(T)
-        self._busy(True)
+        self._busy(True, "pack")
         self.say("報告用のファイルを作っています…")
 
         def work():
@@ -8074,13 +8348,13 @@ class App(_TkBase):
                 made, failed = export_report_pack(folder, t_en, pad, en, jp, rows, out, text, say=lambda m_: self.q.put(lambda: self.say(m_)))
             except Exception as ex:  # noqa: BLE001
                 log_exception("報告用のファイル", type(ex), ex, ex.__traceback__)
-                self.q.put(lambda ex=ex: (self._busy(False), self.say("報告用のファイルを作れませんでした"),
+                self.q.put(lambda ex=ex: (self._busy(False, "pack"), self.say("報告用のファイルを作れませんでした"),
                                           messagebox.showerror("報告用のファイル", f"作れませんでした。\n{ex}")))
                 return
             self.q.put(lambda: done(made, failed))
 
         def done(made, failed):
-            self._busy(False)
+            self._busy(False, "pack")
             self.say(f"報告用のファイルを出しました ({folder.name})")
             self._pack_last = (folder, made, failed)
             messagebox.showinfo("報告用のファイル", "合わない所を記録して、報告用のファイルを出しました。\n\n" + str(folder) + "\n\n"
@@ -8106,8 +8380,10 @@ class App(_TkBase):
             except (OSError, ValueError):
                 rec = None
         en_s, jp_s = str(Path(self.en_var.get()).resolve()), str(jp_p.resolve())
-        if not rec or rec.get("en") != en_s or rec.get("jp") != jp_s or int(rec.get("jp_ast", 0)) != int(self.jp_ast.get()):
-            rec = {"name": jp_p.stem, "en": en_s, "jp": jp_s, "jp_ast": int(self.jp_ast.get()), "mode": mode, "points": []}
+        ast, ch = self.media["jp"].astream, self.media["jp"].ch
+        if (not rec or rec.get("en") != en_s or rec.get("jp") != jp_s or int(rec.get("jp_ast", 0)) != ast or rec.get("jp_ch", "") != ch
+                or record_speed(rec) != self.speed_key()):
+            rec = {"name": jp_p.stem, "en": en_s, "jp": jp_s, "jp_ast": ast, "jp_ch": ch, "speed": self.speed_key(), "mode": mode, "points": []}
         flag, lv, conf = self._seg_level({"en_start": t_en, "en_end": t_en + 0.01}) if self.auto_flags is not None else ("", None, None)
         rec["points"].append({
             "en": round(float(t_en), 3), "jp_ok": None if t_jp is None else round(float(t_jp), 3),
@@ -8176,7 +8452,7 @@ class App(_TkBase):
         threading.Thread(target=work, daemon=True).start()
 
     def open_folder(self):
-        d = str(Path(self.out_path.get()).resolve().parent)
+        d = str(Path(getattr(self, "_out_done", None) or self.out_path.get()).resolve().parent)
         try:
             if sys.platform == "win32":
                 os.startfile(d)  # noqa: S606
@@ -8274,8 +8550,8 @@ class App(_TkBase):
         extra = [("読み込んでいる素材", "\n".join(f"{k}: {v}" for k, v in (("英語版", self.en_var.get()), ("日本語の録画", self.jp_var.get()),
                                                                     ("保存先", self.out_path.get())) if v)),
                  ("直近の警告", "\n".join(self.warns)),
-                 ("直近の自動チェック", "\n".join([str(last.get("out", ""))] + [str(i) for i in last.get("issues", [])]
-                                                + [str(n) for n in last.get("notes", [])]).strip())]
+                 ("直近の自動チェック", "\n".join([str(last.get("out", ""))] + [str(i) for i in last.get("issues") or []]
+                                                + [str(n) for n in last.get("notes") or []]).strip())]
         p = filedialog.asksaveasfilename(title="診断情報を保存", defaultextension=".txt", filetypes=[("テキスト", "*.txt")],
                                          initialfile=f"syncdub_診断情報_{datetime.now():%Y%m%d_%H%M%S}.txt")
         if not p:
@@ -8307,12 +8583,18 @@ class App(_TkBase):
         threading.Thread(target=work, daemon=True).start()
 
     def _restart(self, me):
-        subprocess.Popen([sys.executable, str(me)], **NOWIN)
+        self._shutdown()
+        try:
+            subprocess.Popen([sys.executable, str(me)], **NOWIN)
+        except OSError as ex:
+            _CANCEL.clear()        # 開き直せなかったら、このまま使い続けられるように戻す
+            messagebox.showerror("再起動できません", f"新しい版に置きかえましたが、開き直せませんでした。いちど閉じて、もう一度開いてください。\n\n{ex}")
+            return
         self.destroy()
 
     def _update_found(self, info, code):
         notes = f"\n\n{info['notes']}" if info.get("notes") else ""
-        if not messagebox.askyesno("更新", f"新しい版 {ver_label(info)} があります (現在 {ver_label()})。{notes}\n更新して再起動しますか?"):
+        if not messagebox.askyesno("更新", f"新しい版 {ver_label(info)} があります (現在 {ver_label()})。{notes}\n更新して再起動しますか?") or not self._ok_to_quit("更新"):
             return
         me = Path(__file__).resolve()
         try:
@@ -8353,6 +8635,9 @@ class App(_TkBase):
                     "切り替えたあとで元の版に戻すには、配布ページからファイルを入れ直す必要があります。\n\nそれでも切り替えますか?"):
                 self.say("切り替えをやめました")
                 return
+            if not self._ok_to_quit("再起動"):
+                self.say("切り替えをやめました")
+                return
             try:
                 install_update(code, me)        # いまの版は、バックアップに残る
             except OSError as ex:
@@ -8367,7 +8652,7 @@ class App(_TkBase):
         if not bk:
             messagebox.showinfo("元に戻す", "バックアップがありません")
             return
-        if not messagebox.askyesno("元に戻す", f"{bk.name} に戻して再起動しますか?"):
+        if not messagebox.askyesno("元に戻す", f"{bk.name} に戻して再起動しますか?") or not self._ok_to_quit("再起動"):
             return
         try:
             os.replace(bk, me)
@@ -8432,12 +8717,63 @@ class App(_TkBase):
         self.log.see("end")
 
     def _poll(self):
+        """作業スレッドから届いた「画面への反映」を行う。1つが失敗しても、残りと次の回は必ず続ける
+        (止まると、合成や自動合わせが終わっても画面が変わらず、固まったように見えてしまう)。"""
         try:
             while True:
-                self.q.get_nowait()()
+                fn = self.q.get_nowait()
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    self.report_callback_exception(*sys.exc_info())
         except queue.Empty:
             pass
-        self.after(60, self._poll)
+        try:
+            self.after(60, self._poll)
+        except tk.TclError:        # 終わる途中
+            pass
+
+    # ---------- 動いている処理・中止・終了 ----------
+    def _job_start(self, name, work):
+        """中止できる処理を、作業スレッドで始める。"""
+        job = Job()
+
+        def run_():
+            job.use()
+            work()
+        th = threading.Thread(target=run_, daemon=True, name=name)
+        self._jobs[name] = (job, th)
+        th.start()
+        return job
+
+    def _job_cancel(self, name):
+        j = self._jobs.get(name)
+        if j and j[1].is_alive():
+            threading.Thread(target=j[0].cancel, daemon=True).start()
+            return True
+        return False
+
+    JOB_JA = {"render": "合成", "clip": "切り出し", "find": "録画から探す", "auto": "自動合わせ"}
+
+    def _ok_to_quit(self, what="終了"):
+        """動いている処理があれば、止めてよいか確かめる。"""
+        on = [self.JOB_JA[k] for k, (_j, th) in self._jobs.items() if k in self.JOB_JA and th.is_alive()]
+        return not on or messagebox.askyesno(f"{what}の確認", f"「{'」「'.join(on)}」の途中です。中止して{what}しますか?\n(書きかけのファイルは消します)")
+
+    def _shutdown(self):
+        """動いている ffmpeg を止め、書きかけのファイルが片づくのを少しだけ待つ(ffmpeg だけが裏で動き続けないように)。"""
+        self._find_stop_ev.set()
+        for job, _th in self._jobs.values():
+            job.cancel()
+        cancel_all()
+        end = time.time() + 6
+        for _job, th in self._jobs.values():
+            th.join(max(0.0, end - time.time()))
+
+    def _on_close(self):
+        if self._ok_to_quit():
+            self._shutdown()
+            self.destroy()
 
     def _browse(self, var):
         p = filedialog.askopenfilename(title="ファイルを選択", filetypes=MEDIA_TYPES)
@@ -8460,36 +8796,41 @@ class App(_TkBase):
         if not en or not jp:
             messagebox.showwarning("入力不足", "英語版映像と日本語録画を指定してください")
             return
+        self._drop_auto()
         self.say("音声を読み込み中…(長い録画は少し時間がかかります)")
         self.auto_msg.config(text="ファイルを読み込んでいます…(長い録画は少し時間がかかります)", fg="#333")
         self.pbar.config(value=0)
-        self._busy(True)
-        ast = self.jp_ast.get()  # Tk変数はメインスレッドで読む
+        self._busy(True, "load")
+        ast, ch = self._ast_want(), self._ch_want()  # Tk変数はメインスレッドで読む
         # 読み込みの通し番号。ファイルを続けて入れ替えると読み込みが2つ同時に走り、古いほうがあとから終わって、
         # 画面の表示は新しいファイルなのに中身は古いファイル、という食い違いが起きる。いちばん新しい読み込みの結果だけを使う
         self._load_id = tok = getattr(self, "_load_id", 0) + 1
 
         def work():
             try:
-                m = {"en": Media(en, 0), "jp": Media(jp, ast)}
+                m = {"en": Media(en, 0), "jp": Media(jp, ast, ch=ch)}
                 m["jp"].lr_note = lr_note(m["jp"])      # 二か国語音声かもしれないとき、知らせる(調べるだけ)
             except Exception as ex:  # noqa: BLE001
                 err = getattr(ex, "stderr", b"") or b""
                 msg = f"{ex}\n{err.decode(errors='ignore')[-500:] if isinstance(err, bytes) else err}"
                 self.q.put(lambda: tok == self._load_id and (
                     self.say("読み込み失敗"), self.auto_msg.config(text="⚠ 読み込めませんでした", fg="#b33"),
-                    messagebox.showerror("読み込みエラー", msg), self._busy(False)))
+                    messagebox.showerror("読み込みエラー", msg), self._busy(False, "load")))
                 return
             self.q.put(lambda: self._loaded(m) if tok == self._load_id else None)
         threading.Thread(target=work, daemon=True).start()
 
     def _stale_media(self):
-        """読み込んである中身が、いま画面で選んでいるファイルと違うか。"""
+        """読み込んである中身が、いま画面で選んでいるもの(ファイル・音声の番号・左右の選択)と違うか。"""
         m = self.media
         if not all(m.values()):
             return False
         same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))  # noqa: E731
-        return not (same(m["en"].path, self.en_var.get().strip()) and same(m["jp"].path, self.jp_var.get().strip()))
+        jp = m["jp"]
+        ast = min(self._ast_want(), len(audio_streams(jp.info)) - 1)
+        ch = self._ch_want() if channel_pan(jp.info, ast, self._ch_want()) else ""
+        return not (same(m["en"].path, self.en_var.get().strip()) and same(jp.path, self.jp_var.get().strip())
+                    and ast == jp.astream and ch == jp.ch)
 
     def _loaded(self, m):
         self.media = m
@@ -8500,6 +8841,8 @@ class App(_TkBase):
             same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))  # noqa: E731
             if same(m["en"].path, keep[1]) and same(m["jp"].path, keep[2]):
                 self.items = keep[0]
+                if len(keep) > 3:                   # 左右の選択だけを変えたとき: 速さの判定と、一致度の表示も残す
+                    self._speed_resolved, self.auto_flags = keep[3], keep[4]
         self.reset_history()                        # 前のファイルの区間が、Ctrl+Z で戻ってこないように
         for k in ("en", "jp"):
             t = self.tr[k]
@@ -8515,7 +8858,7 @@ class App(_TkBase):
                 out = pe.with_name(pj.stem + "_jpdub.mkv")
             self._auto_out = str(out)
             self.out_path.set(self._auto_out)
-        self._busy(False)
+        self._busy(False, "load")
         self.rebuild()
         self.say(f"読み込み完了  EN {m['en'].fps:.3f}fps / JP {m['jp'].fps:.3f}fps")
         self.set_active("en")
@@ -8566,8 +8909,20 @@ class App(_TkBase):
         w = self.focus_get()
         if isinstance(w, (tk.Entry, ttk.Entry, tk.Text, ttk.Spinbox, ttk.Combobox)):
             return
-        ks = ev.keysym
+        ks = ev.keysym.lower() if len(ev.keysym) == 1 else ev.keysym
         k = self.active
+        tab = self.nb.select()
+        if tab != str(self.manual):
+            # ほかのタブでは、見えない所で指定やカーソルが変わらないように、効くキーをしぼる(かんたんタブの再生と試聴だけ)
+            if ks == "Tab":
+                nx = ev.widget.tk_focusNext() if hasattr(ev.widget, "tk_focusNext") else None
+                if nx:
+                    nx.focus_set()
+                return "break"
+            if not (tab == str(self.easy) and ks in ("space", "p")):
+                return
+        if ks in ("s", "a", "p") and ev.state & 0x4:      # Ctrl+A などは、ここでは扱わない
+            return
         # Alt が押されているか。Windows では 0x20000。0x8 は、Windows では NumLock(X11 では Alt)なので、Windows では見ない
         # (見ると、NumLock がオンのあいだ、←→ がいつも「線を動かす」になってしまう)
         alt = bool(ev.state & (0x20000 if sys.platform == "win32" else 0x8))
@@ -8721,7 +9076,8 @@ class App(_TkBase):
         def work():
             try:
                 run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-t", "20", "-i", m.path,
-                     "-map", f"0:a:{m.astream}", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav, *keep_streams(m.path)],
+                     "-map", f"0:a:{m.astream}", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le",
+                     *(["-af", m.pan] if m.pan else []), wav, *keep_streams(m.path)],
                     timeout=60, stdin=subprocess.DEVNULL)
                 ok, err = True, ""
             except Exception as ex:  # noqa: BLE001
@@ -9421,9 +9777,13 @@ class App(_TkBase):
             segs.append({"type": "english", "en_start": round(e["en_start"], 4), "en_end": round(e["en_end"], 4)})
         segs.sort(key=lambda x: x["en_start"])
         d = {"en_video": self.en_var.get(), "jp_media": self.jp_var.get(),
-             "jp_audio_stream": self.jp_ast.get(), "output": self.out_path.get(),
+             "jp_audio_stream": self.media["jp"].astream if self.media["jp"] else self._ast_want(),    # 合わせたときの音声(欄の数字ではなく)
+             "output": self.out_path.get(),
              "keep_en_audio": True, "audio_codec": "aac", "audio_bitrate": "256k",
              "segments": segs, "items": self.items}
+        ch = self.media["jp"].ch if self.media["jp"] else self._ch_want()
+        if ch:
+            d["jp_channel"] = ch
         if self.speed_key():
             d["speed"] = self.speed_key()
             if self.speed_key() == "jp_pal":     # PAL版の録画を元の速さに戻す: 回転数を変える方式(高さも一緒に戻る)
@@ -9469,6 +9829,7 @@ class App(_TkBase):
         self.en_var.set(str((base / d["en_video"])))
         self.jp_var.set(str((base / d["jp_media"])))
         self.jp_ast.set(d.get("jp_audio_stream", 0))
+        self.jp_ch.set(JP_CH.get(d.get("jp_channel", ""), JP_CH[""]))
         self.speed_mode.set(SPEED_MODES.get(d.get("speed", ""), SPEED_MODES[""])[0])
         self.out_path.set(str(base / d["output"]) if d.get("output") else "")
         self.items = d.get("items", [])
@@ -9486,11 +9847,13 @@ class App(_TkBase):
 
     # ---------- 合成 ----------
     def render(self):
+        if self._on:             # 読み込み・自動合わせ・合成の途中
+            return
         if not self.segs:
             messagebox.showinfo("区間なし", "区間がありません。先に「自動で合わせる」を実行してください。")
             return
         if self._stale_media():
-            messagebox.showwarning("ファイルが変わっています", "合わせたあとで、ファイルが入れ替わっています。\nもう一度「自動で合わせる」を押してから、合成してください。")
+            messagebox.showwarning("ファイルが変わっています", "合わせたあとで、ファイルか、使う音声の番号・左右の選択が変わっています。\nもう一度「自動で合わせる」を押してから、合成してください。")
             return
         if not self.out_path.get():
             self.pick_out()
@@ -9520,11 +9883,18 @@ class App(_TkBase):
                                        f"{out.name} は、ほかのアプリ(動画プレーヤーなど)で開かれているため、上書きできません。\n\n"
                                        "そのアプリを閉じてからもう一度「合成スタート」を押すか、「変更」で別の名前にしてください。")
                 return
+        lack = disk_shortage(out, self.en_var.get(), self.media["en"].end if self.media["en"] else 0.0)
+        if lack and not messagebox.askyesno("空き容量が足りないかもしれません",
+                                            f"保存先の空き容量は {lack[0] / 1e9:.1f}GB です。出来上がりは {lack[1] / 1e9:.1f}GB ほどになる見込みです。\n\n"
+                                            "このまま合成しますか? (途中で足りなくなると、失敗します)"):
+            return
+        # 合成のあとのチェックと記録には、いまの中身を使う(合成の途中で、保存先やファイルを変えても食い違わないように)
+        snap = self._snapshot(str(out))
         # 設定ファイルは一時フォルダに作り、合成が終わったら消す(出力の隣にゴミを残さない)
         tmpd = Path(tempfile.mkdtemp(prefix="syncdub_"))
         proj = str(tmpd / "project.json")
         Path(proj).write_text(json.dumps(self.project_dict(), ensure_ascii=False), encoding="utf-8")
-        self._busy(True)
+        self._busy(True, "render")
         self.rbar.config(mode="indeterminate")
         self.rbar.start(12)
         self.open_btn.pack_forget()
@@ -9534,14 +9904,23 @@ class App(_TkBase):
         self.say("合成中…")
         self.logw(f"--- 合成開始: {out.name}")
 
+        # 前の自動チェックがまだ動いていたら止める(前の動画を読んでいる間は、同じ名前に置きかえられないため)
+        self._job_cancel("check")
+        chk = self._jobs.get("check")
+
         def work():
             buf = io.StringIO()
             ok = True
             try:
+                if chk:
+                    chk[1].join(10)
                 with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                     main([proj])
             except subprocess.CalledProcessError as ex:
                 buf.write("ffmpegエラー:\n" + (ex.stderr or "")[-1500:])
+                ok = False
+            except PermissionError as ex:
+                buf.write(f"保存先に書き込めません (Permission denied): {ex}")
                 ok = False
             except (ValueError, KeyError, SystemExit) as ex:
                 buf.write(f"エラー: {ex}")
@@ -9558,28 +9937,39 @@ class App(_TkBase):
                 ok = False
             finally:
                 shutil.rmtree(tmpd, ignore_errors=True)
-                self.q.put(lambda: self._render_done(buf.getvalue(), ok))
-        threading.Thread(target=work, daemon=True).start()
+                self.q.put(lambda: self._render_done(buf.getvalue(), ok, snap))
+        self._job_start("render", work)
 
-    def _render_done(self, text, ok):
+    def _snapshot(self, out):
+        """いまの合成に使うもの一式の控え。"""
+        m = self.media
+        return {"out": out, "segs": [dict(x) for x in self.segs], "media": dict(m), "en": self.en_var.get(), "jp": self.jp_var.get(),
+                "ast": m["jp"].astream if m["jp"] else 0, "ch": m["jp"].ch if m["jp"] else "", "speed": self.speed_key(),
+                "mode": getattr(self, "_align_mode", "?"), "hand": bool(self.auto_flags is None and self.items),
+                "align_segs": [dict(x) for x in getattr(self, "_align_segs", None) or []], "unused": list(getattr(self, "_align_unused", None) or [])}
+
+    def _render_done(self, text, ok, snap):
         self.logw(text)
         self.rbar.stop()
         self.rbar.config(mode="determinate", value=0)  # 止まっているときは空にする (緑のブロックを残さない)
-        self._busy(False)
+        self._busy(False, "render")
         if ok is None:
             self.easy_done.config(text="合成を中止しました", fg="#b33")
             self.say("合成を中止しました")
             return
         if ok:
-            self.easy_done.config(text=f"✔ 完成しました: {Path(self.out_path.get()).name}", fg="#1f6f43")
+            self.easy_done.config(text=f"✔ 完成しました: {Path(snap['out']).name}", fg="#1f6f43")
+            self._out_done = snap["out"]
             self.open_btn.pack(side="left", padx=8)
-            self._beta_check(self.out_path.get(), text)      # 出来上がった動画を自動でチェックする
+            self._beta_check(snap, text)      # 出来上がった動画を自動でチェックする
         else:
             self.easy_done.config(text="⚠ 合成に失敗しました (詳細は「手動調整」タブ下のログ)", fg="#b33")
             if "Permission denied" in text:
                 messagebox.showerror("合成に失敗", "保存先に書き込めませんでした。\n\n"
                                      "同じ名前の動画をほかのアプリ(動画プレーヤーなど)で開いていないか、"
                                      "保存先のフォルダに書き込めるかを確かめてください。「変更」で別の名前や場所にもできます。")
+            elif "No space left" in text:
+                messagebox.showerror("合成に失敗", "保存先の空き容量が足りなくなりました。\n\n空きを増やすか、「変更」で別の場所にしてください。")
             else:
                 messagebox.showerror("合成に失敗", text[-600:])
         self.say("合成完了" if ok else "合成に失敗しました")
